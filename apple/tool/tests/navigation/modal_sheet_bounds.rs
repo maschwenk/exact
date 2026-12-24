@@ -38,6 +38,8 @@ const MODAL_BOUNDS_HARNESS: &str = concat!(
     "\nfunc isSceneContentPublisher(_ view: UIView) -> Bool { view is SceneContent }\n",
     include_str!("../../../panes/SplitHost.swift"),
     "\n",
+    include_str!("../../../panes/SplitResize.swift"),
+    "\n",
     include_str!("InspectorPaintHarness.swift"),
     "\n",
     include_str!("InspectorTransfer.swift"),
@@ -385,7 +387,8 @@ fn modal_page_sheet_reports_container_bounds_across_presentation_and_detent_resi
     fs::write(&nav_path, &nav_src).unwrap();
     fs::write(&modal_path, &modal_src).unwrap();
     fs::write(&content_path, &scene_content_src).unwrap();
-    let identifiers = fs::read_to_string(swift_dir.join("TestIdentifiers.swift")).unwrap();
+    let identifiers =
+        fs::read_to_string(swift_dir.join("../accessibility/TestIdentifiers.swift")).unwrap();
     let start = identifiers
         .find("func accessibilityContainerView(")
         .unwrap();

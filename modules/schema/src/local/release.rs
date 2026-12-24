@@ -241,13 +241,21 @@ pub(super) fn release_for(
     artifact: &str,
     packages: &[&str],
 ) -> Result<Release, String> {
-    selected_release(app, target, artifact, packages, vec![])
+    selected_release(
+        app,
+        &exact_plan::Plan::default(),
+        target,
+        artifact,
+        packages,
+        vec![],
+    )
 }
 
 type LinkedCalls = Vec<(ModuleSchema, BTreeMap<String, String>)>;
 
 fn selected_release(
     app: &Path,
+    plan: &exact_plan::Plan,
     target: Target,
     artifact: &str,
     packages: &[&str],
@@ -278,12 +286,33 @@ fn selected_release(
     } else {
         None
     };
+    let mut config_values = BTreeMap::new();
     let mut transport = None;
     let mut speech = None;
     for id in packages {
         if *id == MAPS_PROVIDER {
-            let schema = maps::schema();
-            implementations.insert(MAPS.into(), crate::digest::sha256_hex(maps::SWIFT));
+            let layers = maps::has_layers(plan);
+            // Apple updates can drop the separately recorded overlay implementation.
+            let schema = maps::projected(target != Target::Web || layers);
+            let digest = if target == Target::Web {
+                let url = manifest["config"][MAPS]["styleUrl"]
+                    .as_str()
+                    .unwrap_or_default();
+                config_values.insert(
+                    MAPS.into(),
+                    BTreeMap::from([("styleUrl".into(), url.into())]),
+                );
+                crate::digest::sha256_hex(maps::web(layers).as_bytes())
+            } else {
+                if layers {
+                    implementations.insert(
+                        format!("{MAPS}/layers"),
+                        crate::digest::sha256_hex(maps::LAYERS),
+                    );
+                }
+                crate::digest::sha256_hex(maps::SWIFT)
+            };
+            implementations.insert(MAPS.into(), digest);
             slices.push((MAPS.into(), schema.slices[0].name.clone()));
             schemas.push(schema);
             continue;
@@ -298,6 +327,7 @@ fn selected_release(
             continue;
         }
         let (unit, files) = Workspace::read_inputs(&app, id, &[target])?;
+        check_operation_modes(plan, &unit.schema)?;
         if target.is_apple() {
             let sdk = app
                 .join("modules")
@@ -312,8 +342,10 @@ fn selected_release(
             implementation = crate::digest::sha256_hex(&[implementation.as_bytes(), xml].concat());
         }
         let grants = &unit.schema.slices[0].grants;
-        if target == Target::Linux && !grants.is_empty() {
+        if target == Target::Linux {
             linux_access(&unit.schema)?;
+        }
+        if matches!(target, Target::Linux | Target::Windows) {
             for grant in grants {
                 approved_capability(&manifest, id, grant)?;
             }
@@ -362,7 +394,7 @@ fn selected_release(
         profile: DistributionProfile::Direct,
         embed_mode: EmbedMode::Standalone,
         selected_providers: Default::default(),
-        config_values: Default::default(),
+        config_values,
         acknowledged_privileged: Default::default(),
         artifacts: vec![ArtifactPlan {
             kind: ArtifactKind::MainExecutable,
@@ -444,7 +476,7 @@ pub fn check_ios_calls(app: &Path, plan: &exact_plan::Plan) -> Result<(), String
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    selected_release(app, Target::Ios, "calls", &packages, vec![]).map(drop)
+    selected_release(app, plan, Target::Ios, "calls", &packages, vec![]).map(drop)
 }
 
 fn inspect_selected(
@@ -465,7 +497,7 @@ fn inspect_selected(
     if target == Target::Ios {
         ios_background_audio(&manifest, packages.iter().copied(), plays_media(plan))?;
     }
-    selected_release(app, target, id, &packages, providers)
+    selected_release(app, plan, target, id, &packages, providers)
 }
 
 /// Keep the provider's schema, grants and reachable symbols bound to the same executable.
@@ -482,7 +514,7 @@ pub fn linux_providers(
                 plan,
                 id,
                 notifications(),
-                &[("local", &[SCHEDULE])],
+                &[("local", &[SCHEDULE]), ("dismiss", &[CANCEL])],
                 include_bytes!("../../../registry/declarations/notifications.json"),
             )?;
             // Another target's rule can name a slice that this executable leaves out.

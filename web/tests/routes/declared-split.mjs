@@ -397,7 +397,8 @@ export function declaredSplitTests({ test, afterAll }) {
     assert.deepEqual(errors, []);
     const field = page.getByLabel('Search');
     assert.ok(await field.isVisible(), 'the tab switch reaches the form');
-    assert.ok(await field.evaluate(input => input.form.style === input));
+    assert.equal(await field.getAttribute('id'), 'style@field');
+    assert.ok(await field.evaluate(input => input.form.style instanceof CSSStyleDeclaration));
     await field.fill('draft');
     await press(page, 'One');
     await frames(page);
@@ -487,6 +488,33 @@ export function declaredSplitTests({ test, afterAll }) {
       assert.deepEqual(errors, []);
     });
   }
+
+  regressionTest('fixed-tab', 900, 'ends a resize when the next tab has a fixed list', async (page, url, errors) => {
+    await page.goto(url.href);
+    const list = page.locator('#panel-one').getByTestId('press');
+    const width = async () => (await list.boundingBox()).width;
+    await page.getByRole('button', { name: 'Two' }).focus();
+    const { x, y, width: grip, height } = await page.getByRole('separator').boundingBox();
+    const start = x + grip / 2;
+    const end = start + 380 - await width();
+    await page.mouse.move(start, y + height / 2);
+    await page.mouse.down();
+    await page.mouse.move(end, y + height / 2);
+    assert.equal(await width(), 380);
+    await page.keyboard.press('Enter');
+    await frames(page);
+    assert.equal((await page.locator('#panel-two').boundingBox()).width, 492);
+    await page.mouse.move(end, y + height / 2 + 20);
+    await page.mouse.up();
+    const remaining = await page.locator('[role=separator]').count();
+    await press(page, 'One');
+    assert.equal(await width(), 380, 'the narrow panel cannot clamp the previous drag');
+    assert.equal(remaining, 0);
+    await page.reload();
+    await frames(page);
+    assert.equal(await width(), 380, 'the saved width survives a reload');
+    assert.deepEqual(errors, []);
+  }, engines);
 
   regressionTest('flat-tabs', 900, `releases the list of the tab it leaves`, async (page, url) => {
     await page.goto(url.href);

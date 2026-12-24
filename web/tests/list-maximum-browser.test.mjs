@@ -10,7 +10,7 @@ import { tool } from '../../tools/browser/paths.mjs';
 import { fixtureReady } from './support/browser.mjs';
 import { once } from './support/differential.mjs';
 
-import { interestCopies, interestHints, keyboardPress, intrinsicWidths, tooltipContent, tooltipFixture } from './support/tooltip-content.mjs';
+import { interestCopies, interestHints, keyboardPress, intrinsicBounds, intrinsicWidths, tooltipContent, tooltipFixture } from './support/tooltip-content.mjs';
 import { dialogHints, followingHints, pointerHints, pointerPolicies, shortcutHints } from './support/shortcut-hints.mjs';
 import { componentPercent, functionIcons, imageAlternatives, symbolTests } from './support/component-values.mjs';
 import { numericStyles } from './support/numeric-styles.mjs';
@@ -19,7 +19,14 @@ import { routeSlides } from './routes/slide.mjs';
 import { registerSiblingPaths } from './support/sibling-paths.mjs';
 import { unmatchedLinks } from './support/unmatched-links.mjs';
 import { registerTileReorder } from './support/tile-reorder.mjs';
-import { appShortcuts } from './support/app-shortcuts.mjs';
+import { appShortcuts, platformShortcuts, explicitLink, computedKeys, invalidCommandKey, embeddedKeys } from './support/app-shortcuts.mjs';
+import { registerPressRoles } from './support/press-roles.mjs';
+
+test('explicit link shortcuts activate links', () => explicitLink(build, visit));
+test('computed shortcuts read the platform only for Mod', () => computedKeys(build, visit));
+test('computed shortcuts discard Mod in key position', () => invalidCommandKey(build, visit));
+test('embedded shortcuts resolve on mount', () => embeddedKeys(build, visit));
+test('shortcuts use the reader’s command key', () => platformShortcuts(build, visit));
 
 for (const engine of ['chromium','firefox']) for (const dev of [false,true]) {
   test(`the app routes unclaimed shortcuts in ${engine} (dev=${dev})`, async () => {
@@ -103,7 +110,7 @@ afterAll(async () => {
   if (work) rmSync(work, { recursive: true, force: true });
 });
 
-function build(name, source, dev, inputs = {}) {
+function build(name, source, dev, inputs = {}, flags = []) {
   const app = join(work, name);
   mkdirSync(app);
   writeFileSync(join(app, 'app.json'), '{"name":"Bounds","app":{"id":"dev.exact.bounds","name":"Bounds"}}');
@@ -114,7 +121,7 @@ function build(name, source, dev, inputs = {}) {
     writeFileSync(path, bytes);
   }
   const out = join(app, 'out');
-  const result = Bun.spawnSync([cli, '--static-web', 'build', app, '--out', out, '--json', ...(dev ? ['--dev'] : [])], { cwd: root });
+  const result = Bun.spawnSync([cli, '--static-web', 'build', app, '--out', out, '--json', ...flags, ...(dev ? ['--dev'] : [])], { cwd: root });
   return { result, out };
 }
 
@@ -220,6 +227,7 @@ component App:
 const read = (page, id) => page.getByTestId(id).textContent();
 
 registerPublications(build, visit, read, cli);
+registerPressRoles(publish, visit, build);
 routeSlides(build, visit, cli);
 registerSiblingPaths(build, visit, cli);
 unmatchedLinks(build, visit, read);
@@ -527,6 +535,7 @@ for (const engine of ['chromium', 'firefox']) {
 }
 test('a dialog reopened under a still pointer keeps its keyboard tooltip on resize', () => dialogHints(build, visit));
 test('a visual shortcut hint leaves focus and dialog Escape with the control', () => shortcutHints(build, visit));
+test('intrinsic bounds match the engine rectangles and follow state', () => intrinsicBounds(publish, visit));
 test('intrinsic widths reach ordinary views and manual tooltips', () => intrinsicWidths(publish, visit));
 test('keyed tooltips wrap to the authored width and open only for live content', () =>
   visit(publish('keyed-tooltip-content', tooltipFixture(), false), tooltipContent));

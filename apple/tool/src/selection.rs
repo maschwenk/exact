@@ -201,8 +201,7 @@ pub(crate) fn opener(entries: ClockEntries) -> &'static str {
     }
 }
 
-/// The collection entries an origin product's archive compiles, decided from the plan by
-/// the rule every host's selection follows ([`CollectionLinks::for_plan`]).
+/// Origin archive entries follow the shared [`CollectionLinks::for_plan`] rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OriginCollection {
     /// Ascending primary key: the flat reader and entries.
@@ -216,29 +215,27 @@ pub(crate) enum OriginCollection {
 /// The envelope reader and the owned code representation compiled into its archive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OriginArchive {
+    pub list_selection: bool,
     pub collection: OriginCollection,
     pub paged_code: bool,
     pub field_defaults: bool,
     pub live_reads: bool,
+    pub rereads: bool,
     pub localized: bool,
 }
 
 impl OriginArchive {
     pub(crate) fn for_envelope(envelope: &[u8]) -> Result<Self> {
         let opened = open_collection(envelope)?;
-        let paged_code = opened.plan().needs_code_paging();
         Ok(Self {
             localized: opened.plan().locale.is_some(),
+            list_selection: exact_core_plan::lists::uses_selection(opened.plan()),
             field_defaults: !opened.plan().declared_defaults().is_empty(),
             live_reads: opened.plan().has_live_sources(),
+            rereads: opened.plan().has_http_context(),
+            paged_code: opened.plan().needs_code_paging(),
             collection: OriginCollection::for_plan(&opened).check(opened)?,
-            paged_code,
         })
-    }
-
-    pub(crate) fn with_updates(mut self, updates: bool) -> Self {
-        self.paged_code |= updates;
-        self
     }
 }
 
@@ -412,6 +409,7 @@ pub fn native_hints(plan: &Plan) -> bool {
 /// The local origin archive reports scroll offsets without the native list placement table.
 pub(crate) fn uikit_native_hints(plan: &Plan, list_placement: bool) -> bool {
     shared_hints(plan, list_placement)
+        || control_label(plan)
         || menu_commands(plan)
         || marked_input(plan)
         || composition_end(plan)
@@ -529,6 +527,12 @@ fn paint_style(style: StyleId) -> bool {
     matches!(field, "background_color" | "background_image") || field.starts_with("border_")
 }
 
+pub(crate) use exact_core_plan::native_tables::uikit_popover_side as popover_side;
+
+pub fn mac_popover_side(plan: &Plan) -> bool {
+    selects_style(plan, |style| style == StyleId::PositionArea)
+}
+
 pub(crate) fn emits_paint(plan: &Plan) -> bool {
     selects_style(plan, paint_style)
 }
@@ -555,6 +559,11 @@ pub(crate) fn accessibility_hidden(plan: &Plan) -> bool {
 /// A dynamic role can produce a heading; the property id comes from the kernel table.
 pub fn heading(plan: &Plan) -> bool {
     native_property(plan, &[PropId::AccessibilityRole])
+}
+
+pub fn control_label(plan: &Plan) -> bool {
+    property_values(plan, PropId::SemanticTag)
+        .any(|expr| literal_string(plan, expr) == Some("label"))
 }
 
 /// Whether this UIKit product links `Select.swift`.
@@ -925,8 +934,8 @@ pub(crate) fn status_announcements(plan: &Plan) -> bool {
     accessibility_rows(plan, Some("STATUS_ANNOUNCEMENTS"))
 }
 
-pub fn status_role(plan: &Plan) -> bool {
-    property_values(plan, PropId::AccessibilityRole).any(|code| names_role(plan, code, &["status"]))
+pub fn has_role(plan: &Plan, roles: &[&str]) -> bool {
+    property_values(plan, PropId::AccessibilityRole).any(|code| names_role(plan, code, roles))
 }
 
 fn appearance_none(plan: &Plan, node: &NodesRow) -> bool {

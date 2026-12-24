@@ -293,7 +293,7 @@ pub fn uses_invokers(plan: &Plan) -> bool {
 }
 
 /// Single source of truth for UIKit popover presentation semantics (`P11`), shared
-/// between `engine/core-engine` (`Dialogs::entry`/`publish`) and `apple/tool` (`admit_ios_plan`).
+/// between `engine/core-engine` (`Sites::dialog_entry` and `Dialogs::publish`) and `apple/tool` (`admit_ios_plan`).
 #[inline]
 pub fn is_alertdialog_role(role: &str) -> bool {
     role == "alertdialog"
@@ -307,6 +307,19 @@ pub fn is_popover_command(cmd: &str) -> bool {
 #[inline]
 pub fn is_popover_hide_action(action: &str) -> bool {
     action.eq_ignore_ascii_case("hide")
+}
+
+/// UIKit owns menu placement. Only a panel can use a preferred side.
+pub fn uikit_popover_side(plan: &Plan) -> bool {
+    plan.nodes.iter().any(|node| {
+        let bindings = || node_bindings(plan, &node);
+        bindings().any(|b| b.is_style(exact_schema::StyleId::PositionArea))
+            && bindings().any(|b| b.is_prop(PropId::Popover))
+            && bindings().all(|b| {
+                !b.is_prop(PropId::AccessibilityRole)
+                    || crate::code::word_domain::<true>(plan, &b, uikit_panel_role)
+            })
+    })
 }
 
 pub fn uikit_panel_role(role: &str) -> bool {
@@ -518,6 +531,9 @@ macro_rules! native_readers {
             pub(crate) sheet_headers: Option<crate::tags::PrepareHeaders>,
             pub(crate) style_snapshot: bool,
             pub(crate) preview: bool,
+            pub(crate) unpainted: bool,
+            /// The presenter measures and draws vertical paragraphs.
+            pub vertical_text: bool,
             pub selectable_paragraphs: bool,
             /// Transitions can link the presentation reader without the UIKit interaction.
             pub selection_groups: bool,
@@ -543,6 +559,8 @@ macro_rules! native_readers {
                     sheet_headers: None,
                     style_snapshot: false,
                     preview: false,
+                    unpainted: false,
+                    vertical_text: false,
                     selectable_paragraphs: false,
                     selection_groups: false,
                     #[cfg(any(not(exact_core_product), not(exact_native), target_os = "linux"))]
@@ -617,6 +635,12 @@ impl NativeTables {
     pub const PREVIEW: Self = Self {
         preview: true,
         ..Self::DYNAMIC
+    };
+
+    /// A session that a test or a walk drives also accepts styles that only a presenter reads.
+    pub const UNPAINTED: Self = Self {
+        unpainted: true,
+        ..Self::PREVIEW
     };
 
     pub const fn with_sheet_headers(mut self) -> Self {
@@ -1095,17 +1119,34 @@ pub fn requests_playback_controls(plan: &Plan, binding: &BindingsRow) -> bool {
         && crate::literal_value(plan, binding) != Some(exact_plan::Value::Bool(false))
 }
 
+/// The events that UIKit reports from its audio player alone, with their handler keys.
+pub(crate) const PLAYER_EVENTS: [(EventKind, &str); 5] = [
+    (EventKind::Play, "handlers.event.play"),
+    (EventKind::Pause, "handlers.event.pause"),
+    (EventKind::Ended, "handlers.event.ended"),
+    (EventKind::Timeupdate, "handlers.event.timeupdate"),
+    (EventKind::Durationchange, "handlers.event.durationchange"),
+];
+
+pub(crate) fn player_event(event: EventKind) -> bool {
+    PLAYER_EVENTS.iter().any(|row| row.0 == event)
+}
+
 /// Only a per-app UIKit archive can carry the foreground player.
 pub fn foreground_audio(plan: &Plan, node: &NodesRow) -> bool {
     use crate::vocab::PropId::*;
     cfg!(any(exact_audio, not(target_os = "ios")))
-        && node.handlers.is_empty()
+        && node
+            .handlers
+            .iter()
+            .map(|id| plan.handler(id).event)
+            .all(|event| event == EventKind::Error || player_event(event))
         && node_bindings(plan, node).all(|b| {
             b.kind != BindingKind::Prop
                 || match crate::vocab::PropId::from_wire(b.id) {
                     Some(
                         SemanticTag | Src | Paused | Autoplay | Loop | Muted | Volume
-                        | PlaybackRate | Id | TestId | AccessibilityLabel,
+                        | PlaybackRate | CurrentTime | Id | TestId | AccessibilityLabel,
                     ) => true,
                     Some(Controls) => !requests_playback_controls(plan, &b),
                     _ => false,
@@ -1262,19 +1303,24 @@ pub fn workspace_table(
     })
 }
 
-/// Two specified values among width, height and ratio determine the image box.
+/// An intrinsic bound can need the image ratio even with two definite dimensions.
 #[inline]
 pub fn uses_image_sizes(plan: &Plan) -> bool {
     use crate::Declaration::Set;
-    use exact_core::style_ir::{image_needs_measurement, specifies_image_size};
-    use exact_schema::StyleId::{AspectRatio, Height, Width};
+    use exact_core::style_ir::{image_needs_measurement, specifies_image_size, StyleValue};
+    use exact_schema::StyleId::*;
+    let bounds = [MinWidth, MaxWidth, MinHeight, MaxHeight];
     plan.nodes.iter().any(|node| {
+        let last = |key| {
+            node_bindings(plan, &node)
+                .filter(|b| b.is_style(key))
+                .last()
+        };
         let specified = |key| {
             if key == Height {
                 return crate::style_selection::definite_image_height(plan, node);
             }
-            let bindings = node_bindings(plan, &node).filter(|b| b.is_style(key));
-            bindings.last().is_some_and(|b| {
+            last(key).is_some_and(|b| {
                 // A numeric ratio can be zero.
                 key == Width && !crate::may_return_unit(plan, &b, "")
                     || crate::lists::every_value(plan, &b, |v| {
@@ -1283,7 +1329,15 @@ pub fn uses_image_sizes(plan: &Plan) -> bool {
                     })
             })
         };
+        let intrinsic_bound = |b: BindingsRow| {
+            crate::may_return_unit(plan, &b, "-content")
+                && !crate::lists::every_value(plan, &b, |v| {
+                    let parsed = crate::parse_scalar_open(plan, &b, v);
+                    !matches!(parsed, Some(Set(StyleValue::Keyword(_))))
+                })
+        };
         node.node_type == NodeType::Image as u8
-            && image_needs_measurement([Width, Height, AspectRatio].map(specified))
+            && (image_needs_measurement([Width, Height, AspectRatio].map(specified))
+                || bounds.into_iter().filter_map(last).any(intrinsic_bound))
     })
 }

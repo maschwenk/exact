@@ -2,10 +2,10 @@ import AppKit
 
 @MainActor class MacParagraphBase: NSTextView {
   private weak var host: SessionView?
-  private var node: UInt32 = 0
+  private(set) var node: UInt32 = 0
   private weak var handledClick: NSEvent?
 
-  func bindMenu(_ host: SessionView, _ id: UInt32) {
+  func bindOwner(_ host: SessionView, _ id: UInt32) {
     self.host = host
     node = id
   }
@@ -18,7 +18,7 @@ import AppKit
     let text: ExactSceneText? = scene.row(node, .text)
     host.flushPendingFocusOut()
     let sent = host.triggerContextMenu(
-      for: node, at: host.convert(event.locationInWindow, from: nil))
+      for: node, at: host.convert(event.locationInWindow, from: nil), event)
     let menus = host.menuHostStorage as? MacMenuHost
     return text?.selectable == 2 || (sent && menus?.hasMenuRequest == true)
   }

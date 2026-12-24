@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "../../packages/in-app-browser/src/identity.rs"]
 pub mod browser;
+#[path = "../../packages/location/src/identity.rs"]
+pub mod location;
 #[path = "../../packages/media/src/identity.rs"]
 pub mod media;
 #[path = "../../packages/notifications/src/test_permission.rs"]
@@ -312,14 +314,14 @@ fn provider_files(
         let pick = match target {
             Target::Web => matches!(name.as_str(), "index.js" | "index.mjs" | "index.ts"),
             Target::Android => name.ends_with(".kt"),
-            Target::Linux if name == "lib.rs" => true,
-            Target::Linux => {
+            Target::Linux | Target::Windows if name == "lib.rs" => true,
+            Target::Linux | Target::Windows => {
                 return Err(format!(
-                    "{}: Linux providers take only lib.rs, found {name:?}",
+                    "{}: a provider written in Rust is one lib.rs, found {name:?}",
                     dir.display()
                 ));
             }
-            Target::Windows | Target::Tvos => false,
+            Target::Tvos => false,
             _ => name.ends_with(".swift"),
         };
         if (folder != "apple"
@@ -366,7 +368,13 @@ fn add_sources(
         let mut refusal = None;
         // A declaration lists every host. Preserve a broken adapter's
         // diagnostic there until the corresponding target is selected.
-        let files = if targets.contains(&target) {
+        let files = if let Some(st) = schema.streams.iter().find(|st| !st.args.is_empty()) {
+            refusal = Some(format!(
+                "`{}` cannot take stream arguments on {}. Replace it with a parameterless revision stream and a keyed `read`.",
+                st.name, target.as_str()
+            ));
+            vec![]
+        } else if targets.contains(&target) {
             match apple::check_background_requirements(&schema.slices[0].grants, target)
                 .and_then(|_| source_files(root, target, consulted))
             {
@@ -389,8 +397,12 @@ fn add_sources(
             binding,
             refusal_reason: refusal.or_else(|| {
                 (!supported).then(|| {
+                    let file = match target {
+                        Target::Linux | Target::Windows => "lib.rs",
+                        _ => "",
+                    };
                     format!(
-                        "{} needs a {} implementation under modules/{}/{}/",
+                        "{} needs a {} implementation under modules/{}/{}/{file}",
                         schema.package_id,
                         target.as_str(),
                         &schema.package_id[6..],
@@ -663,6 +675,47 @@ pub fn load(app: &Path, package_id: &str, target: Target) -> Result<ModuleSchema
     Ok(unit.schema)
 }
 
+/// A stored resource must never restart a provider operation declared as a send.
+pub fn check_operation_modes(plan: &exact_plan::Plan, schema: &ModuleSchema) -> Result<(), String> {
+    let package = &schema.package_id;
+    for row in plan
+        .modules
+        .iter()
+        .filter(|m| plan.str(m.package) == package)
+    {
+        let name = plan.str(row.declared);
+        let matches = if row.live {
+            schema.streams.iter().any(|s| s.name == name)
+        } else if row.send {
+            if name.contains('.') {
+                continue; // View commands have their own binding.
+            }
+            schema
+                .operations
+                .iter()
+                .any(|op| op.name == name && !op.read_only)
+        } else {
+            // Published values and one-shot reads both use non-live source rows.
+            let metadata: Value = serde_json::from_str(plan.str(row.substitute))
+                .map_err(|e| format!("{package}.{name}: {e}"))?;
+            if metadata["publishedValue"] == true {
+                schema.published_values.iter().any(|v| v.name == name)
+            } else {
+                schema
+                    .operations
+                    .iter()
+                    .any(|op| op.name == name && op.read_only)
+            }
+        };
+        if !matches {
+            return Err(format!(
+                "{package}.{name} is missing or has a different call mode. Recompile the app with its current module.contract"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub const WEB_VAPID: &str = "web.vapidPublicKey";
 pub const VAPID_FORMAT: &str =
     "an uncompressed 65-byte P-256 public key encoded as unpadded base64url";
@@ -680,7 +733,16 @@ pub fn vapid_encoding(key: &str) -> bool {
 }
 
 pub const NOTIFICATIONS: &str = "@exact/notifications";
+pub fn routed_reminders(plan: &exact_plan::Plan) -> bool {
+    plan.modules.iter().any(|m| {
+        provider_interface(plan.str(m.package)) == NOTIFICATIONS
+            && serde_json::from_str::<serde_json::Value>(plan.str(m.substitute))
+                .is_ok_and(|v| v["declared"]["tapUrl"][0] == true)
+    })
+}
+
 const SCHEDULE: &str = "scheduleLocal";
+const CANCEL: &str = "cancelLocal";
 const SUBSCRIBE: &str = "subscribePush";
 const UNSUBSCRIBE: &str = "unsubscribePush";
 
@@ -694,6 +756,7 @@ pub fn provider_interface(id: &str) -> &str {
             | NOTIFICATIONS
             | MAPS
             | browser::PACKAGE_ID
+            | location::PACKAGE_ID
             | translation::PACKAGE_ID),
         ) => name,
         _ => id,
@@ -711,7 +774,9 @@ pub fn standalone_apple_calls(plan: &exact_plan::Plan) -> impl Iterator<Item = (
         let id = plan.str(m.package);
         let name = plan.str(m.declared);
         match provider_interface(id) {
-            browser::PACKAGE_ID | translation::PACKAGE_ID => Some((name, id)),
+            browser::PACKAGE_ID | location::PACKAGE_ID | translation::PACKAGE_ID => {
+                Some((name, id))
+            }
             media::PACKAGE_ID if media::VIDEO_CALLS.contains(&name) => Some((name, id)),
             _ => None,
         }
@@ -749,8 +814,12 @@ pub fn bind_native_calls(file: &mut contract_syntax::File, target: &str) {
             | (browser::PACKAGE_ID, browser::CORE, browser::OPEN) => {
                 matches!(target, "ios" | "macos" | "android")
             }
+            (location::PACKAGE_ID, location::CORE, location::POSITION | location::PERMISSION) => {
+                matches!(target, "ios" | "android")
+            }
             (translation::PACKAGE_ID, _, _) => matches!(target, "ios" | "macos"),
             (NOTIFICATIONS, "local", SCHEDULE) => matches!(target, "ios" | "macos" | "linux"),
+            (NOTIFICATIONS, "dismiss", CANCEL) => target == "linux",
             (NOTIFICATIONS, "push", SUBSCRIBE | UNSUBSCRIBE) => ios,
             _ => false,
         };
@@ -771,6 +840,20 @@ pub fn browser_provider(
         schema,
         &[(browser::CORE, &[browser::OPEN])],
         include_bytes!("../../registry/declarations/in-app-browser.json"),
+    )
+}
+
+pub fn location_provider(
+    plan: &exact_plan::Plan,
+    id: &str,
+    schema: ModuleSchema,
+) -> Result<ModuleSchema, String> {
+    linked_slice(
+        plan,
+        id,
+        schema,
+        &[(location::CORE, &[location::POSITION, location::PERMISSION])],
+        include_bytes!("../../registry/declarations/location.json"),
     )
 }
 

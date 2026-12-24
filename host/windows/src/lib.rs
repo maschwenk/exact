@@ -3,6 +3,8 @@ use display::host::ExactApp;
 pub use display::paint::{self, Effect, Quad};
 #[cfg(feature = "place")]
 pub use display::place;
+#[cfg(feature = "modules")]
+pub use display::providers as modules;
 /// What an embedding gives a window that writes or keeps values.
 #[cfg(feature = "storage")]
 pub use display::{
@@ -48,6 +50,8 @@ pub use picture::PicturePreview;
 mod playlist;
 #[cfg(feature = "player")]
 pub use playlist::PlaylistNames;
+#[cfg(all(feature = "titlebar", any(windows, test)))]
+mod caption;
 #[cfg(all(windows, feature = "titlebar"))]
 pub mod titlebar;
 #[cfg(windows)]
@@ -534,7 +538,11 @@ impl Program {
             #[cfg(not(feature = "text-drag"))]
             return Err("Windows preview does not support Contract drag and drop".into());
         }
-        if !plan.modules.is_empty() {
+        #[cfg(feature = "modules")]
+        let linked = _calls.modules();
+        #[cfg(not(feature = "modules"))]
+        let linked = false;
+        if !linked && !plan.modules.is_empty() {
             return Err("Windows preview cannot load native modules".into());
         }
         let mut command = None;

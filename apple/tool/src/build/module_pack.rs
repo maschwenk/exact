@@ -100,6 +100,12 @@ fn checked_dir(root: &Path, host: &HostPackManifest) -> Result<(PathBuf, Index)>
 
 type Inputs = Vec<(String, String)>;
 
+fn changed_input<'a>(old: &'a Inputs, new: &'a Inputs) -> Option<&'a str> {
+    let common = new.iter().zip(old).take_while(|(a, b)| a == b).count();
+    let longer = if old.len() > new.len() { old } else { new };
+    longer.get(common).map(|(name, _)| name.as_str())
+}
+
 /// A single pre-signing executable, private to one interactive launcher.
 /// The launcher fixes the compiler options and environment for the run.
 #[derive(Default)]
@@ -120,13 +126,7 @@ impl SimulatorLink {
             eprintln!("exact dev (iOS): linking Swift modules without a cached executable");
             return Ok(false);
         };
-        let common = inputs.iter().zip(old).take_while(|(a, b)| a == b).count();
-        let longer = if old.len() > inputs.len() {
-            old
-        } else {
-            inputs
-        };
-        if let Some((name, _)) = longer.get(common) {
+        if let Some(name) = changed_input(old, inputs) {
             eprintln!("exact dev (iOS): relinking because {name} changed");
             return Ok(false);
         }
@@ -237,18 +237,9 @@ fn link_app(input: LinkInput<'_>, reuse: Option<&SimulatorLink>) -> Result<()> {
     let mut args = strings(&[
         "--sdk", sdk_name, "swiftc", "-sdk", &sdk, "-target", &triple,
     ]);
-    let provider_args = packages.attach_installed(&ctx, &dir).map_err(|error| {
-        let snapshot = work.join("inputs");
-        let original = app.display().to_string();
-        let error = error.replace(&snapshot.display().to_string(), &original);
-        // The compiler command uses ./path and Swift drops ./ from file locations.
-        if let Ok(relative) = snapshot.strip_prefix(std::env::current_dir().unwrap_or_default()) {
-            return error
-                .replace(&format!("./{}", relative.display()), &original)
-                .replace(&relative.display().to_string(), &original);
-        }
-        error
-    })?;
+    let provider_args = packages
+        .attach_installed(&ctx, &dir)
+        .map_err(|error| source_paths(error, &work, app))?;
     args.extend(provider_args);
     for name in FILES
         .iter()
@@ -273,8 +264,8 @@ fn link_app(input: LinkInput<'_>, reuse: Option<&SimulatorLink>) -> Result<()> {
     args.extend(["-o".into(), executable.display().to_string()]);
     run_in(app, "xcrun", &args)?;
     sections.remove()?;
-    if !simulator {
-        compile_icon(manifest, app, &ctx, plist)?;
+    if !simulator && !exact_apple_stamp::icons::has_alternates(&manifest.json) {
+        compile_icon(manifest, app, sdk_name, bundle, plist, false)?;
     }
     fs::remove_dir_all(&work)?;
     if let Some(cache) = reuse {
@@ -286,39 +277,79 @@ fn link_app(input: LinkInput<'_>, reuse: Option<&SimulatorLink>) -> Result<()> {
     Ok(())
 }
 
+fn source_paths(mut error: String, work: &Path, app: &Path) -> String {
+    let snapshot = work.join("inputs");
+    let original = app.display().to_string();
+    // SwiftPM resolves symlinks before it passes paths to the compiler.
+    if let Ok(real) = snapshot.canonicalize() {
+        error = error.replace(&real.display().to_string(), &original);
+    }
+    let error = error.replace(&snapshot.display().to_string(), &original);
+    // The compiler command uses ./path and Swift drops ./ from file locations.
+    if let Ok(relative) = snapshot.strip_prefix(std::env::current_dir().unwrap_or_default()) {
+        return error
+            .replace(&format!("./{}", relative.display()), &original)
+            .replace(&relative.display().to_string(), &original);
+    }
+    error
+}
+
+pub fn stamp_icons(
+    request: &exact_apple_stamp::stamp::StampRequest,
+    manifest: &contract::Manifest,
+    bundle: &Path,
+    plist: &mut exact_apple_stamp::plist::PlistOptions,
+) -> std::result::Result<(), StampError> {
+    let (_, sdk, _) = catalogue::names(request.sdk == SdkTarget::Simulator);
+    compile_icon(manifest, request.app_dir, sdk, bundle, plist, false)
+        .map_err(|e| StampError::new("stamp.icons", e.to_string()))
+}
+
 pub(super) fn compile_icon(
     manifest: &contract::Manifest,
     app: &Path,
-    build: &native_views::local::Build<'_>,
+    sdk: &str,
+    bundle: &Path,
     plist: &mut exact_apple_stamp::plist::PlistOptions,
+    archive: bool,
 ) -> Result<()> {
-    // Only an explicitly declared full-size PNG is an input to the asset
-    // compiler. Smaller development icons keep the portable plist path.
-    let Some(src) = manifest.json["icons"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|icon| icon["sizes"] == "1024x1024")
-        .filter_map(|icon| icon["src"].as_str())
-        .find(|s| s.to_ascii_lowercase().ends_with(".png"))
-    else {
+    if archive && !exact_apple_stamp::icons::has_alternates(&manifest.json) {
         return Ok(());
+    }
+    let sets = exact_apple_stamp::icons::catalog(app, &manifest.json, archive)?;
+    if sets.is_empty() {
+        return Ok(());
+    }
+    let staging = tempfile::tempdir_in(bundle.parent().ok_or("missing staging directory")?)?;
+    let catalog = if archive {
+        PathBuf::from(
+            std::env::var_os("EXACT_DEVICE_ICON_CATALOG")
+                .ok_or("Build alternate_icons with the iOS archive worker.")?,
+        )
+    } else {
+        staging.path().join("Assets.xcassets")
     };
-    let source = join_confined(app, Path::new(src)).map_err(|e| e.to_string())?;
-    let staging = tempfile::tempdir_in(build.out)?;
-    let catalog = staging.path().join("Assets.xcassets");
-    let icons = catalog.join("AppIcon.appiconset");
-    fs::create_dir_all(&icons)?;
-    let png = read_no_follow(&source).map_err(|e| e.to_string())?;
-    fs::write(icons.join("Icon.png"), png)?;
+    fs::create_dir(&catalog)?;
     let metadata = serde_json::json!({
         "images":[{"filename":"Icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],
         "info":{"author":"xcode","version":1}
     });
-    fs::write(icons.join("Contents.json"), metadata.to_string())?;
+    let mut args = icon_args(sdk, &plist.minimum_os, &plist.device_family);
+    for (name, png) in sets {
+        if name != "AppIcon" {
+            args.extend(strings(&["--alternate-app-icon", name]));
+            plist.alternate_icons.push(name.into());
+        }
+        let icons = catalog.join(format!("{name}.appiconset"));
+        fs::create_dir(&icons)?;
+        fs::write(icons.join("Icon.png"), png)?;
+        fs::write(icons.join("Contents.json"), metadata.to_string())?;
+    }
+    if archive {
+        return Ok(());
+    }
     let compiled = staging.path().join("compiled");
     fs::create_dir(&compiled)?;
-    let mut args = icon_args(build.sdk_name, &plist.minimum_os, &plist.device_family);
     args.extend(strings(&[
         &catalog.display().to_string(),
         "--compile",
@@ -331,7 +362,7 @@ pub(super) fn compile_icon(
         "asset compiler did not produce an app icon catalogue");
     for file in fs::read_dir(compiled)? {
         let file = file?;
-        let dest = build.resources.join(file.file_name());
+        let dest = bundle.join(file.file_name());
         reject_if!(dest.exists() => "app icon would replace {}", dest.display());
         fs::rename(file.path(), dest)?;
     }

@@ -90,7 +90,7 @@ Then check the app for each platform you ship. A check without a host can pass e
 cargo run --locked -p exact-cli --bin exact -- check ios ../my-app/app.contract
 ```
 
-Exact 3 has 16 `@exact/*` packages: `auth-session`, `background`, `clipboard`, `device`, `in-app-browser`, `keyboard`, `local-auth`, `local-server`, `maps`, `media`, `notifications`, `oauth`, `photos`, `sign-in`, `translation` and `webview`.
+Exact 3 has 17 `@exact/*` packages: `auth-session`, `background`, `clipboard`, `device`, `in-app-browser`, `keyboard`, `local-auth`, `local-server`, `location`, `maps`, `media`, `notifications`, `oauth`, `photos`, `sign-in`, `translation` and `webview`.
 
 Check [which operations run on each host](../../@main/modules/PACKAGES.md#where-packages-run) before porting a package call. The web runs selected operations. iOS, Android, macOS and Linux support `writeText` from `@exact/clipboard` as a statement. Standalone iOS and macOS apps without collections support `scheduleLocal`. Adding a grant cannot enable a missing operation.
 
@@ -200,6 +200,14 @@ component App:
 Let `fullscreenchange` update the label. It sends `true` when the container enters full screen and `false` when it leaves, including when the user presses Escape. If the browser declines the request, the label stays the same.
 
 To show the video alone, use `requestFullscreen("clip")` and move `fullscreenchange=changed` to the `video`. The button is then outside the full-screen element.
+
+If a link inside the player pushes a page onto the [stack](contract.md#routes-and-overlays), the browser stays in full screen. The new page may not respond to clicks, and Back returns to the full-screen player. To leave full screen when following the link, set `navigate=follow` on `main` and call `exitFullscreen()` before `go`.
+
+```contract
+action follow(url: string):
+  exitFullscreen()
+  nav = go(nav, url)
+```
 
 ## Move app logic and data
 

@@ -140,7 +140,7 @@ pub(crate) fn framed_candidate<'a>(
     c: &'a Component,
     ct: &ComponentTypes,
     classes: Option<&BTreeSet<&str>>,
-    keyed: bool,
+    (keyed, strict): (bool, bool),
 ) -> Result<(bool, BTreeSet<&'a str>), &'static str> {
     if ct.actions.iter().any(|params| Ty::list_action(params))
         || ct
@@ -198,8 +198,9 @@ pub(crate) fn framed_candidate<'a>(
             }
             // The caller lowers `children` without the body's `with style`.
             Node::WithStyle { body, .. }
-                if Node::walk(body)
-                    .any(|n| matches!(n, Node::Children { .. } | Node::Slot { .. })) =>
+                if strict
+                    && Node::walk(body)
+                        .any(|n| matches!(n, Node::Children { .. } | Node::Slot { .. })) =>
             {
                 return Err("styled-children")
             }
@@ -534,7 +535,11 @@ pub(crate) fn split_action_arg(expr: &Expr) -> Option<(&str, &[Expr])> {
 
 /// Collect identifiers read by `c`'s states, derives, actions, and view (including action-prop
 /// references inside handler attributes) so `component_reads` retains every needed prop and derive.
-pub(crate) fn extra_framed_reads<'a>(c: &'a Component, names: &mut BTreeSet<&'a str>) {
+pub(crate) fn extra_framed_reads<'a>(
+    c: &'a Component,
+    web_target: bool,
+    names: &mut BTreeSet<&'a str>,
+) {
     for s in &c.states {
         collect_expr_idents(&s.expr, names);
     }
@@ -555,8 +560,11 @@ pub(crate) fn extra_framed_reads<'a>(c: &'a Component, names: &mut BTreeSet<&'a 
     // as value-prop reads (`a_class_name_is_not_a_read_of_the_same_named_prop`).
     for n in Node::walk(&c.view) {
         match n {
-            Node::Element { attrs, .. } => {
+            Node::Element { tag, attrs, .. } => {
                 for a in attrs {
+                    if !web_target && crate::dataset::custom(tag, &a.name) {
+                        continue;
+                    }
                     for value in contract_syntax::inline::attribute_values(a) {
                         collect_expr_idents(value, names);
                     }
@@ -580,6 +588,16 @@ pub(crate) fn extra_framed_reads<'a>(c: &'a Component, names: &mut BTreeSet<&'a 
             _ => {}
         }
     }
+}
+
+/// Whether an expression of `c` has the identifier `name`.
+pub(crate) fn mentions(c: &Component, name: &str) -> bool {
+    let mut names = BTreeSet::new();
+    extra_framed_reads(c, true, &mut names);
+    let view = Node::walk(&c.view).flat_map(Node::exprs);
+    (view.chain(c.derives.iter().map(|d| &d.expr)))
+        .for_each(|e| collect_expr_idents(e, &mut names));
+    names.contains(name)
 }
 
 fn collect_expr_idents<'a>(e: &'a Expr, names: &mut BTreeSet<&'a str>) {

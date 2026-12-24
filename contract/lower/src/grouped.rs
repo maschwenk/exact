@@ -116,14 +116,11 @@ pub(crate) fn style(tag: &str, attrs: &[Attr]) -> Result<Option<&'static str>, L
     if named_style == "none" {
         return Ok(None);
     }
-    if let Some(a) = attrs
-        .iter()
-        .find(|a| a.name == "virtualized" && !matches!(a.value, Expr::Bool(false, _)))
-    {
+    if crate::collection::is_virtual_list(tag, attrs) && crate::collection::row_list(attrs) {
         return err(
             "lower-grouped-list",
-            "a grouped list builds every row (a settings screen, not a feed); it is never `virtualized`",
-            a.span,
+            "A virtualized grouped list must stack sections vertically. Remove `display=\"flex\"` from the list.",
+            named.span,
         );
     }
     match STYLES.iter().find(|s| **s == named_style) {
@@ -256,6 +253,13 @@ pub(crate) fn list_rows(style: &'static str, span: Span, cover: bool, attrs: &[A
     if let Some((_, value)) = list_bottom(Some(style), span) {
         sheet.push(attr("padding-bottom", value, span));
     }
+    // Start with one section in the list's 512-point bootstrap window.
+    // A single-row estimate could build the entire feed before measurement.
+    if crate::collection::is_virtual_list("list", attrs)
+        && !attrs.iter().any(|a| a.name == "estimated-item-height")
+    {
+        sheet.push(n("estimated-item-height", 512., span));
+    }
     if cover {
         sheet.extend(side_rows(attrs, &[], span));
     }
@@ -278,6 +282,10 @@ pub(crate) fn side_rows(attrs: &[Attr], class: &[Attr], span: Span) -> Vec<Attr>
     let mut sheet = Vec::new();
     // Leaving both sides to scroll insets gives full-width rows sideways travel.
     let rows: Vec<_> = attrs.iter().chain(class).flat_map(tags::rows).collect();
+    // Either inline edge can occupy either side after a direction change.
+    if rows.contains(&StyleId::PaddingInlineStart) || rows.contains(&StyleId::PaddingInlineEnd) {
+        return sheet;
+    }
     let left = !rows.contains(&StyleId::PaddingLeft);
     let right = !rows.contains(&StyleId::PaddingRight);
     let sized = rows
@@ -894,6 +902,8 @@ fn s_val(value: &str, span: Span) -> Expr {
 /// A grouped list's row: the sheet's rows, without the look of an element
 /// that yields it to the row (`row_look`).
 pub(crate) fn row(node: &Node, separated: bool, swiped: bool, class: ClassRows<'_>) -> Node {
+    let adjusted = actions::setting_row(class.cx, node);
+    let node = adjusted.as_ref().unwrap_or(node);
     match crate::row_look::yielded(node) {
         Some(own) => styled(&own, separated, swiped, class),
         None => styled(node, separated, swiped, class),
@@ -1035,7 +1045,7 @@ fn styled(node: &Node, separated: bool, swiped: bool, class: ClassRows<'_>) -> N
     // A label beside a field: the row wraps, so where both do not fit (the accessibility text
     // sizes) the field goes under the label, as in a `Form`, rather than squeezing the label
     // to nothing.
-    let field = field_beside_label(children);
+    let field = field_beside_label(tag, children);
     let mut sheet = vec![
         s("display", "flex", span),
         s("flex-direction", "row", span),

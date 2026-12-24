@@ -19,6 +19,7 @@ pub(super) struct Configuration {
     pub(super) app_http: bool,
     pub(super) button_hints: bool,
     pub(super) press_detail: bool,
+    pub(super) popover_side: bool,
     pub(super) field_events: bool,
     pub(super) secure_field: bool,
     pub(super) field_change: bool,
@@ -73,7 +74,7 @@ impl Configuration {
         let field_keys = crate::selection::window_keys(plan);
         let hover = crate::selection::listens(plan, Hover);
         let image_load = super::images::plan_uses_image_load(plan);
-        let press_detail = resident || plan.takes_mouse_record();
+        let press_detail = resident || plan.reads_mouse_record();
         let field_events = press_detail
             || field_change
             || field_submit
@@ -89,6 +90,7 @@ impl Configuration {
         Self {
             images: crate::selection::native(plan, "Image"),
             press_detail,
+            popover_side: resident || crate::selection::popover_side(plan),
             field_events,
             secure_field: crate::selection::secure_field_text(plan),
             field_change,

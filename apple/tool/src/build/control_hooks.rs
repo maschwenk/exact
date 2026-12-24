@@ -53,6 +53,32 @@ pub fn standalone_search_hooks(padded_fields: bool) -> String {
 }
 
 impl SwiftHooks {
+    pub(super) fn emit_press_activation(&self, out: &mut String) {
+        return_if!(!self.press_detail);
+        let control = swift(
+            self.appearance,
+            "extension SceneControl",
+            "final class PressControl: SceneControlBase",
+        );
+        for declaration in [
+            Some(control),
+            self.button.then_some("extension SceneButton"),
+            self.text_controls.then_some("extension TextControl"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let _ = writeln!(out, "{declaration} {{");
+            out.push_str(r#"  override func accessibilityActivate() -> Bool {
+    guard isEnabled, allControlEvents.contains(.touchUpInside) else { return super.accessibilityActivate() }
+    sendActions(for: .touchUpInside)
+    return true
+  }
+}
+"#);
+        }
+    }
+
     pub(super) fn emit_control_hooks(&self, out: &mut String) {
         out.when(self.header_search && self.field_selection, HEADER_SELECTION);
         out.when(
@@ -113,13 +139,13 @@ impl SwiftHooks {
                 ""
             };
             let deliver = if self.captured_shown || self.canvas_field_events {
-                "guard let shown = snapshot.shown(target) else { return }; var t = shown.target; var queued = false; let ok = Array(value.utf8).withUnsafeBufferPointer { exact_session_text(session, &t, shown.authority.raw, $0.baseAddress, $0.count, &queued) }; if !ok { refuse(sessionError()) }; if queued { runPosted(shown: true) }"
+                "guard let shown = snapshot.shown(target) else { return false }; var t = shown.target; var queued = false; let ok = Array(value.utf8).withUnsafeBufferPointer { exact_session_text(session, &t, shown.authority.raw, $0.baseAddress, $0.count, &queued) }; if !ok { refuse(sessionError()) }; if queued { runPosted(shown: true, completion: completion) }\n    return queued"
             } else {
-                "var t = target; let ok = Array(value.utf8).withUnsafeBufferPointer { exact_session_text(session, &t, $0.baseAddress, $0.count) }; if !ok { refuse(sessionError()) }; runPosted()"
+                "var t = target; let ok = Array(value.utf8).withUnsafeBufferPointer { exact_session_text(session, &t, $0.baseAddress, $0.count) }; if !ok { refuse(sessionError()) }; runPosted(completion: completion)\n    return true"
             };
             let _ = writeln!(
                 out,
-                "@MainActor @inline(__always) func resetRecycledSelectHook(_ view: SessionView, _ child: UIView) {{ view.resetRecycledSelect(child)\n{reset} }}\n                 extension SessionView {{ func deliverSelectValue(_ id: UInt32, _ value: String) {{ guard let session, let snapshot, let n = snapshot.node(id), snapshot.acceptsTarget(id, generation: n.generation), n.flags & SceneFlag.disabled == 0 else {{ return }}; let target = ExactSceneTarget(revision: snapshot.header.revision, node: n.node, generation: n.generation); {deliver} }} }}"
+                "@MainActor @inline(__always) func resetRecycledSelectHook(_ view: SessionView, _ child: UIView) {{ view.resetRecycledSelect(child)\n{reset} }}\n                 extension SessionView {{ @discardableResult func deliverSelectValue(_ id: UInt32, _ value: String, completion: ((Bool) -> Void)? = nil) -> Bool {{ guard let session, let snapshot, let n = snapshot.node(id), snapshot.acceptsTarget(id, generation: n.generation), n.flags & SceneFlag.disabled == 0 else {{ return false }}; let target = ExactSceneTarget(revision: snapshot.header.revision, node: n.node, generation: n.generation); {deliver}\n  }} }}"
             );
         }
         enum Face {
@@ -171,6 +197,9 @@ impl SwiftHooks {
                 View => continue,
             };
             let _ = writeln!(faces, "{case} {call}");
+        }
+        if self.control_label {
+            types.push_str("  case SceneKind.box.rawValue: return (view.snapshot?.row(node.node, .formcontrol) as ExactSceneFormControl?) == nil ? nil : SceneControlLabel.self\n");
         }
         if self.text_controls {
             types.push_str("  case SceneKind.text.rawValue: return node.flags & SceneFlag.pressable != 0 ? TextControl.self : nil\n");

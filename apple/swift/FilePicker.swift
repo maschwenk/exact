@@ -24,12 +24,11 @@ final class SceneFilePicker: ScenePickerButton, UIDocumentPickerDelegate {
   private var request: DocumentRequest?
   private var types: [UTType] = []
   private var flags: UInt32 = 0
-  private var multiple: Bool { flags & 32 != 0 }
 
   func apply(_ host: SessionView, _ id: UInt32) {
     guard let snapshot = host.snapshot, let node = snapshot.node(id) else { return }
     if self.host == nil {
-      addTarget(self, action: #selector(choose), for: .touchUpInside)
+      addTarget(self, action: #selector(choose), for: .primaryActionTriggered)
       setTitleColor(.link, for: .normal)
     }
     if let target = request?.input.target,
@@ -63,7 +62,7 @@ final class SceneFilePicker: ScenePickerButton, UIDocumentPickerDelegate {
   @objc private func choose() {
     guard request?.active != true, let (owner, target) = presentation() else { return }
     let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
-    picker.allowsMultipleSelection = multiple
+    picker.allowsMultipleSelection = flags & 32 != 0
     picker.delegate = self
     request = DocumentRequest(picker, target)
     present(picker, from: owner)
@@ -88,7 +87,8 @@ final class SceneFilePicker: ScenePickerButton, UIDocumentPickerDelegate {
     _ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]
   ) {
     guard let request, request.beginImport(controller) else { return }
-    guard !urls.isEmpty, multiple || urls.count == 1 else {
+    // The input can turn single while the picker is open.
+    guard !urls.isEmpty, controller.allowsMultipleSelection || urls.count == 1 else {
       self.request = nil
       return
     }

@@ -112,7 +112,10 @@ where
     }
 
     #[cfg(any(exact_native, feature = "document-reader"))]
-    fn document_source(&self, slot: exact_core::SlotId) -> Option<alloc::string::String> {
+    pub(super) fn document_source(
+        &self,
+        slot: exact_core::SlotId,
+    ) -> Option<alloc::string::String> {
         use exact_core::scene_delta::columns::Value;
         let reader = self.session.as_ref()?.reader();
         let row = reader.get(slot)?;
@@ -188,6 +191,18 @@ where
             return false;
         };
         self.document_source(slot).as_deref() == Some(source)
+    }
+
+    /// Whether a load reports a document other than the one the frame asks for now.
+    #[cfg(exact_android_frames)]
+    pub(crate) fn stale_document(
+        &self,
+        kind: exact_scene::NativeEvent,
+        target: Target,
+        source: &str,
+    ) -> bool {
+        kind == exact_scene::NativeEvent::Load
+            && !self.webview_source_matches(self.view.scene.session(), target, source)
     }
 
     /// Accept an isolated height observation at the width of this frame (LLP 1253.002 D3).

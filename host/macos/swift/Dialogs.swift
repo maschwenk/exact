@@ -165,6 +165,7 @@ final class MacDialogHost {
       openAlerts[$0.node]?.window ?? host?.views[$0.node]?.window
     }
   }
+  var modal: UInt32? { stack.last { $0.kind != 3 }?.node }
   func requestCloseTopmost() {
     if let top = stack.last { requestCloseDialog(top.node) }
   }
@@ -220,6 +221,10 @@ final class MacDialogHost {
     stack.removeAll { !isOpenDialog($0.node) }
     host?.keyViewLoopDirty = true
     guard let host, !host.retired, let session = host.session else { return }
+    // A revision that opens or closes a dialog compares its own live regions first.
+    DispatchQueue.main.async { [weak host] in
+      if let host { host.liveRegions.applied(host) }
+    }
     pendingClose = pendingClose.filter { isOpenDialog($0.key) }
     var presented = stack.map(\.node)
     if let hint = host.interest.shown { presented.removeAll { $0 == hint } }
@@ -455,8 +460,10 @@ final class MacDialogHost {
           invoker == nil
           ? NSRect(origin: sheetCardFrame(surface.bounds, w, h).origin, size: .zero)
           : anchor.view.convert(anchor.rect, to: surface)
-        let x = floor(max(8, min(surface.bounds.width - w - 8, anchorRect.minX)))
-        let y = floor(max(8, min(surface.bounds.height - h - 8, anchorRect.maxY + 6)))
+        let point = macPopoverOrigin(
+          snapshot, dialogId, invoker, surface, rect: anchorRect, w, h)
+        let x = floor(max(8, min(surface.bounds.width - w - 8, point.x)))
+        let y = floor(max(8, min(surface.bounds.height - h - 8, point.y)))
         let frame = NSRect(x: x, y: y, width: w, height: h)
         let overlay = backgroundCard(content, cardFrame: frame, popover: true)
         surface.addSubview(overlay)
@@ -466,7 +473,9 @@ final class MacDialogHost {
         let page = macPopoverContent(host, content, anchor.view)
         if !explicit { activateClipboardPopover(host, anchor.view) }
         let shown = nativePopovers.show(
-          dialogId, content: page, anchor: anchor, transient: spec.closedBy == 2
+          dialogId, host: host, content: page, anchor: anchor,
+          edge: macPopoverEdge(snapshot, dialogId, invoker, anchor.view) ?? .maxY,
+          transient: spec.closedBy == 2
         ) {
           [weak self] id in
           self?.popoverClosedByPlatform(id)
@@ -667,7 +676,7 @@ final class MacDialogHost {
 private func dialogPane<T: NSView>(_ host: T, _ opening: MacDialogOpening, _ frame: NSRect)
   -> NSView
 { MacSheetContainerView(frame: frame) }
-private final class MacSheetContainerView: NSView { override var isFlipped: Bool { true } }
+final class MacSheetContainerView: NSView { override var isFlipped: Bool { true } }
 private func sheetCardFrame(_ bounds: NSRect, _ width: CGFloat, _ height: CGFloat) -> NSRect {
   NSRect(
     x: floor(max(0, (bounds.width - width) * 0.5)),
