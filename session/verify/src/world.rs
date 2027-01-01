@@ -6,8 +6,100 @@ use exact_engine_carrier::{Asked, Carrier, Given, Heard, Need, Nothing, SourceHo
 use exact_session::{test_driver::VERIFY_CALL_TIMEOUT, Carries, Issued, ModuleWorker};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
+
+type KeptKey = (String, Vec<u8>, Option<String>);
+
+enum KeptSlot {
+    InFlight,
+    Ready(Option<Reply>),
+}
+
+/// Synchronized single-flight ask-once answer store shared across parallel worker threads
+/// so every `(source, args, target)` key is asked at most once across an entire walk run.
+#[derive(Default)]
+pub(crate) struct SharedKept {
+    entries: Mutex<BTreeMap<KeptKey, KeptSlot>>,
+    ready: Condvar,
+}
+
+impl SharedKept {
+    fn get_or_insert_with(
+        &self,
+        key: KeptKey,
+        compute: impl FnOnce() -> Option<Reply>,
+    ) -> Option<Reply> {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match guard.get(&key) {
+                Some(KeptSlot::Ready(reply)) => return reply.clone(),
+                Some(KeptSlot::InFlight) => {
+                    guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                None => {
+                    guard.insert(key.clone(), KeptSlot::InFlight);
+                    break;
+                }
+            }
+        }
+        drop(guard);
+
+        struct InFlightGuard<'a> {
+            shared: &'a SharedKept,
+            key: Option<KeptKey>,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(key) = self.key.take() {
+                    let mut guard = self.shared.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.remove(&key);
+                    self.shared.ready.notify_all();
+                }
+            }
+        }
+        let mut pending = InFlightGuard { shared: self, key: Some(key) };
+        let reply = compute();
+        let key = pending.key.take().expect("key held until completion");
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key, KeptSlot::Ready(reply.clone()));
+        self.ready.notify_all();
+        reply
+    }
+
+    fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|slot| matches!(slot, KeptSlot::Ready(_)))
+            .count()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn merge_from(&self, other: &SharedKept) {
+        let other_ready: Vec<(KeptKey, Option<Reply>)> = other
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(k, v)| match v {
+                KeptSlot::Ready(reply) => Some((k.clone(), reply.clone())),
+                KeptSlot::InFlight => None,
+            })
+            .collect();
+        if other_ready.is_empty() {
+            return;
+        }
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, v) in other_ready {
+            guard.entry(k).or_insert(KeptSlot::Ready(v));
+        }
+    }
+}
 
 /// What answers an app call.
 pub trait Answers {
@@ -107,8 +199,7 @@ impl Answers for Process {
     }
 }
 
-#[derive(Default)]
-pub struct World {
+pub struct World<A: ?Sized = dyn Answers> {
     /// Sources of calls left pending because nothing in this world answers them.
     pub(crate) unanswered: BTreeSet<String>,
     /// Sources that native code answers. `answers` runs only the app's own functions.
@@ -116,13 +207,30 @@ pub struct World {
     /// Answers calls that Contract makes to native code.
     pub(crate) direct: Option<exact_session::test_driver::DirectAnswers>,
     pub(crate) accounts: std::collections::HashMap<String, Reply>,
-    answers: Option<Box<dyn Answers>>,
+    answers: Option<Box<A>>,
     /// By source, arguments and, where the reply depends on it, target.
-    kept: BTreeMap<(String, Vec<u8>, Option<String>), Option<Reply>>,
+    kept: Arc<SharedKept>,
     #[cfg(test)]
     pub(crate) seed_cache_stateful: bool,
     #[cfg(test)]
     pub(crate) seed_omit_state_key: bool,
+}
+
+impl<A: ?Sized> Default for World<A> {
+    fn default() -> Self {
+        Self {
+            unanswered: BTreeSet::new(),
+            module_sources: BTreeSet::new(),
+            direct: None,
+            accounts: std::collections::HashMap::new(),
+            answers: None,
+            kept: Arc::default(),
+            #[cfg(test)]
+            seed_cache_stateful: false,
+            #[cfg(test)]
+            seed_omit_state_key: false,
+        }
+    }
 }
 
 /// Released work carried in one fork. Tickets of the last input are in release order.
@@ -195,8 +303,85 @@ impl<C> CallReleases<C> {
     }
 }
 
-pub fn same_call<A, B>(a: &Call<A>, b: &Call<B>) -> bool {
-    a.target == b.target && a.source == b.source && a.args == b.args
+/// Thread-safe metadata for one released app call (capability stripped to `CapabilityInfo`).
+#[derive(Clone, Debug)]
+pub(crate) struct CallMeta {
+    pub target: String,
+    pub source: String,
+    pub args: Vec<u8>,
+    pub info: CapabilityInfo,
+}
+
+impl CallMeta {
+    pub(crate) fn from_call<E: Carries>(call: &Call<E::Capability>) -> Self {
+        Self {
+            target: call.target.clone(),
+            source: call.source.clone(),
+            args: call.args.clone(),
+            info: E::info(&call.capability),
+        }
+    }
+
+    pub(crate) fn matches<C>(&self, actual: &Call<C>) -> bool {
+        self.target == actual.target && self.source == actual.source && self.args == actual.args
+    }
+}
+
+/// Thread-safe metadata snapshot of [`CallReleases`] for parallel probe scheduling.
+#[derive(Clone, Default)]
+pub(crate) struct CallReleasesSummary {
+    pub latest: Vec<u64>,
+    pub all: BTreeMap<u64, CallMeta>,
+    pub cancelled: BTreeSet<u64>,
+    pub cancelled_at_release: BTreeSet<u64>,
+    pub earlier: BTreeMap<u64, u64>,
+}
+
+/// Thread-safe metadata snapshot of [`Released`] for parallel probe scheduling.
+#[derive(Clone, Default)]
+pub(crate) struct ReleasedSummary {
+    pub latest: Vec<u64>,
+    pub pending: BTreeMap<u64, Work<CapabilityInfo>>,
+    pub retired: BTreeMap<u64, Work<CapabilityInfo>>,
+    pub earlier: BTreeMap<u64, u64>,
+    pub calls: CallReleasesSummary,
+}
+
+impl ReleasedSummary {
+    pub(crate) fn from_released<E: Carries>(r: &Released<E::Capability>) -> Self {
+        let map_work = |w: &Work<E::Capability>| Work {
+            capability: E::info(&w.capability),
+            target: w.target.clone(),
+            method: w.method.clone(),
+            url: w.url.clone(),
+            headers: w.headers.clone(),
+            body: w.body.clone(),
+            forced: w.forced,
+            cacheable: w.cacheable,
+        };
+        Self {
+            latest: r.latest.clone(),
+            pending: r.pending.iter().map(|(&k, w)| (k, map_work(w))).collect(),
+            retired: r.retired.iter().map(|(&k, w)| (k, map_work(w))).collect(),
+            earlier: r.earlier.clone(),
+            calls: CallReleasesSummary {
+                latest: r.calls.latest.clone(),
+                all: r.calls.all.iter().map(|(&k, c)| (k, CallMeta::from_call::<E>(c))).collect(),
+                cancelled: r.calls.cancelled.clone(),
+                cancelled_at_release: r.calls.cancelled_at_release.clone(),
+                earlier: r.calls.earlier.clone(),
+            },
+        }
+    }
+
+    pub(crate) fn get(&self, ticket: u64) -> Option<&Work<CapabilityInfo>> {
+        self.pending.get(&ticket).or_else(|| self.retired.get(&ticket))
+    }
+
+    /// Whether the last input released a request for `target`.
+    pub(crate) fn sends(&self, target: &str) -> bool {
+        self.latest.iter().any(|&t| self.get(t).is_some_and(|work| work.target == target))
+    }
 }
 
 impl<C> Default for Released<C> {
@@ -234,6 +419,11 @@ impl<C> Released<C> {
         self.pending.get(&ticket).or_else(|| self.retired.get(&ticket))
     }
 
+    /// Whether the last input released a request for `target`.
+    pub(crate) fn sends(&self, target: &str) -> bool {
+        self.latest.iter().any(|&t| self.get(t).is_some_and(|work| work.target == target))
+    }
+
     pub fn key(&self) -> key::Work {
         let requests = self.pending.iter().map(|(&ticket, w)| {
             (ticket, (w.method.clone(), w.url.clone(), w.target.clone(), w.body.clone()))
@@ -250,10 +440,32 @@ impl<C> Released<C> {
 /// Rounds of calls one input may cause before the walk calls them unsettled.
 const ROUNDS: usize = 64;
 
-impl World {
+impl World<dyn Answers> {
     /// A world whose calls `answers` answers; with none, a call stays pending.
     pub fn new(answers: Option<Box<dyn Answers>>) -> World {
         World { answers, ..World::default() }
+    }
+}
+
+impl World<dyn Answers + Send> {
+    pub(crate) fn new_send(answers: Option<Box<dyn Answers + Send>>) -> Self {
+        Self { answers, ..Self::default() }
+    }
+
+    pub(crate) fn with_shared_kept(
+        answers: Option<Box<dyn Answers + Send>>,
+        kept: Arc<SharedKept>,
+    ) -> Self {
+        Self { answers, kept, ..Self::default() }
+    }
+}
+
+impl<A: Answers + ?Sized> World<A> {
+    pub(crate) fn merge_from<B: ?Sized>(&mut self, other: World<B>) {
+        self.unanswered.extend(other.unanswered);
+        if !Arc::ptr_eq(&self.kept, &other.kept) {
+            self.kept.merge_from(&other.kept);
+        }
     }
 
     pub fn reset(&mut self) {
@@ -352,6 +564,16 @@ impl World {
         })
     }
 
+    pub(crate) fn arrival_meta(&mut self, call: &CallMeta) -> Reply {
+        let dummy = Call {
+            capability: (),
+            target: call.target.clone(),
+            source: call.source.clone(),
+            args: call.args.clone(),
+        };
+        self.arrival(&dummy, call.info.clone())
+    }
+
     /// `None` leaves the call waiting for HTTP.
     fn answer<C>(
         &mut self,
@@ -381,11 +603,9 @@ impl World {
         }
         let target = answers.reads_target();
         let asked = (call.source.clone(), call.args.clone(), target.then(|| call.target.clone()));
-        if let Some(kept) = self.kept.get(&asked) {
-            return Ok(kept.clone());
-        }
-        let reply = answers.issued(issued, &call.source, &call.args);
-        self.kept.insert(asked, reply.clone());
+        let reply = self
+            .kept
+            .get_or_insert_with(asked, || answers.issued(issued, &call.source, &call.args));
         Ok(reply)
     }
 
@@ -404,5 +624,70 @@ impl World {
             ));
         }
         fixed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn shared_kept_asks_once_and_never_mixes_answers_across_16_threads() {
+        for run in 0..60u64 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = Arc::new(SharedKept::default());
+            let mut worlds: Vec<World<dyn Answers + Send>> = (0..16)
+                .map(|wi| {
+                    let calls = calls.clone();
+                    let answer_fn = move |_source: &str, _args: &[u8]| {
+                        let seq = calls.fetch_add(1, Ordering::SeqCst);
+                        // Return a value that varies with every invocation if asked more than once.
+                        let val = ((run as usize) ^ wi ^ (seq * 97)) as f64;
+                        Reply::Called(Ok(exact_plan::Value::Number(val).to_bytes()))
+                    };
+                    World::with_shared_kept(Some(Box::new(answer_fn)), shared.clone())
+                })
+                .collect();
+            let barrier = Arc::new(std::sync::Barrier::new(16));
+            let observed: Vec<Option<Reply>> = std::thread::scope(|s| {
+                worlds
+                    .iter_mut()
+                    .map(|w| {
+                        let b = barrier.clone();
+                        s.spawn(move || {
+                            b.wait();
+                            let call = Call {
+                                capability: (),
+                                target: "res".to_owned(),
+                                source: "pick".to_owned(),
+                                args: vec![1, 2, 3],
+                            };
+                            w.answer(
+                                &call,
+                                CapabilityInfo {
+                                    ticket: 1,
+                                    session: 1,
+                                    generation: 1,
+                                    owner: 1,
+                                    kind: exact_engine_api::Kind::OneShot,
+                                },
+                            )
+                            .unwrap()
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect()
+            });
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "run {run} asked more than once");
+            let first = &observed[0];
+            assert!(
+                observed.iter().all(|reply| reply == first),
+                "run {run} observed mixed answers across threads"
+            );
+            assert_eq!(shared.len(), 1);
+        }
     }
 }

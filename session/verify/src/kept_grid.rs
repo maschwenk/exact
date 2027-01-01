@@ -6,7 +6,7 @@ mod server;
 
 use crate::api::{Claim, Evidence, Fact, Replayed, Walked};
 use crate::walk::{Context, Input, Seen};
-use crate::world::{Released, World};
+use crate::world::World;
 use exact_core_engine::CoreEngine;
 use exact_plan::Plan;
 use std::collections::BTreeMap;
@@ -73,12 +73,14 @@ struct Checked {
 const ASSUMPTION: &str = "the app's server follows LLP 1283.000 D4: claim ids before work, commit the answer with the work, repeat answers and refusals, close ids, and retain them for within; exact verify does not test the app's server";
 
 impl Checks {
-    pub fn check<C>(
+    /// `sends` is whether the last input released a request for a mutation. The plans come from
+    /// any engine of the app.
+    pub fn check<A: crate::Answers + ?Sized>(
         &mut self,
         seen: &Seen,
-        releases: &Released<C>,
+        sends: impl Fn(&str) -> bool,
         reached: &CoreEngine,
-        world: &mut World,
+        world: &mut World<A>,
         ctx: &Context<'_>,
         options: &crate::Options,
         states: u64,
@@ -89,21 +91,19 @@ impl Checks {
         }
         for (index, row) in ctx.plan.kept_mutations.iter().enumerate() {
             let name = ctx.plan.str(ctx.plan.mutations[row.mutation.0 as usize].name);
-            if !releases.latest.iter().any(|t| releases.get(*t).is_some_and(|w| w.target == name))
-                || self.mutations.contains_key(name)
-            {
+            if !sends(name) || self.mutations.contains_key(name) {
                 continue;
             }
             self.run(index, &seen.path, reached, world, ctx, options, states);
         }
     }
 
-    fn run(
+    fn run<A: crate::Answers + ?Sized>(
         &mut self,
         index: usize,
         path: &[Input],
         reached: &CoreEngine,
-        world: &mut World,
+        world: &mut World<A>,
         ctx: &Context<'_>,
         options: &crate::Options,
         states: u64,
@@ -179,14 +179,16 @@ impl Checks {
         }
     }
 
-    pub fn authored(
+    pub fn authored<A: crate::Answers + ?Sized>(
         &mut self,
-        test: &contract_syntax::TestDecl,
-        run: &exact_session::test_driver::TestResult,
-        app: exact_session::test_driver::TestApp<'_>,
-        compiled: &exact_core_engine::Compiled,
+        (test, run, app, compiled): (
+            &contract_syntax::TestDecl,
+            &exact_session::test_driver::TestResult,
+            exact_session::test_driver::TestApp<'_>,
+            &exact_core_engine::Compiled,
+        ),
         ctx: &Context<'_>,
-        world: &mut World,
+        world: &mut World<A>,
         options: &crate::Options,
         states: u64,
     ) {

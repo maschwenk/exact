@@ -49,6 +49,10 @@ use std::sync::Arc;
 use world::World;
 
 /// The walk's bound and how it counts states.
+///
+/// Parallelism defaults to [`std::thread::available_parallelism`] for independent forks and
+/// probes, and can be overridden with the `EXACT_VERIFY_THREADS` environment variable (any
+/// positive integer, e.g. `EXACT_VERIFY_THREADS=1` for single-threaded execution).
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Inputs after an open, at most.
@@ -365,45 +369,133 @@ fn walked(
     let walk_only = matches!(&provider, Provider::App(Some(_)));
     options.wanted()?;
     let mut context = walk::Context::new(&router, &journal, &url_projection, plan);
-    let mut world = match (calls, provider) {
+    let module_sources: BTreeSet<String> = if calls && !walk_only {
+        // The app carrier only answers app sources. Contract's own calls go to the native
+        // model, where there is one (LLP 1172.025 A8).
+        plan.modules.iter().map(|m| plan.str(plan.source(m.source).name).to_owned()).collect()
+    } else {
+        BTreeSet::new()
+    };
+    let n_workers = if journal.is_active()
+        || collection
+        || matches!(options.seed, Some(Seed::RestoresPanic))
+    {
+        1
+    } else {
+        std::env::var("EXACT_VERIFY_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+    };
+    enum WalkWorlds {
+        Serial(World),
+        Parallel(Vec<World<dyn Answers + Send>>),
+    }
+    let mut worlds = match (calls, provider) {
         (true, Provider::Native(open, sessions)) => {
             context.native = Some(sessions);
-            let model = Arc::new(std::sync::Mutex::new(open()));
-            let state = Arc::downgrade(&model);
-            let current = state.clone();
-            let direct = native::direct_sends(plan, move || current.upgrade());
-            let worker = suite
-                .module_worker_with_native(app, native::bind(model))
-                .map_err(Refusal::NoApp)?
-                .ok_or_else(|| Refusal::NoApp("no app.ts worker".into()))?;
-            let native = native::Native { worker, model: state, open };
-            let mut world = World::new(Some(Box::new(native)));
-            world.direct = Some(direct);
-            world
+            let mut list = Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                let model = Arc::new(std::sync::Mutex::new(open()));
+                let dirty = Arc::new(AtomicBool::new(false));
+                let state = Arc::downgrade(&model);
+                let current = state.clone();
+                let direct = native::direct_sends_tracked(
+                    plan,
+                    move || current.upgrade(),
+                    Some(dirty.clone()),
+                );
+                let worker = suite
+                    .module_worker_with_native(app, native::bind_tracked(model, dirty.clone()))
+                    .map_err(Refusal::NoApp)?
+                    .ok_or_else(|| Refusal::NoApp("no app.ts worker".into()))?;
+                let native = native::Native { worker, model: state, open: open.clone(), dirty };
+                let mut w = World::new_send(Some(Box::new(native)));
+                w.direct = Some(direct);
+                w.module_sources = module_sources.clone();
+                list.push(w);
+            }
+            WalkWorlds::Parallel(list)
         }
-        (false, _) => World::new(None),
-        (true, Provider::App(Some(answers))) => World::new(Some(answers)),
+        (false, _) if n_workers > 1 => {
+            let list = (0..n_workers).map(|_| World::new_send(None)).collect();
+            WalkWorlds::Parallel(list)
+        }
+        (false, _) => {
+            let mut w = World::new(None);
+            if collection {
+                w.accounts = test_driver::offline_account(plan).map_err(Refusal::NoApp)?;
+            }
+            WalkWorlds::Serial(w)
+        }
+        (true, Provider::App(Some(answers))) => {
+            let mut w = World::new(Some(answers));
+            w.module_sources = module_sources;
+            WalkWorlds::Serial(w)
+        }
         (true, Provider::App(None)) => match suite.module_worker(app).map_err(Refusal::NoApp)? {
-            Some(worker) => World::new(Some(Box::new(world::Module(worker)))),
+            Some(first_worker) => {
+                if n_workers > 1 && !suite.answers_compiled() {
+                    let shared_kept = Arc::new(world::SharedKept::default());
+                    let mut list = Vec::with_capacity(n_workers);
+                    let mut first = World::with_shared_kept(
+                        Some(Box::new(world::Module(first_worker))),
+                        shared_kept.clone(),
+                    );
+                    first.module_sources = module_sources.clone();
+                    list.push(first);
+                    for _ in 1..n_workers {
+                        let worker = suite
+                            .module_worker(app)
+                            .map_err(Refusal::NoApp)?
+                            .ok_or_else(|| Refusal::NoApp("no app.ts worker".into()))?;
+                        let mut w = World::with_shared_kept(
+                            Some(Box::new(world::Module(worker))),
+                            shared_kept.clone(),
+                        );
+                        w.module_sources = module_sources.clone();
+                        list.push(w);
+                    }
+                    WalkWorlds::Parallel(list)
+                } else {
+                    let mut w = World::new(Some(Box::new(world::Module(first_worker))));
+                    w.module_sources = module_sources;
+                    if collection {
+                        w.accounts = test_driver::offline_account(plan).map_err(Refusal::NoApp)?;
+                    }
+                    WalkWorlds::Serial(w)
+                }
+            }
             None if !plan.tools.is_empty() => {
                 call_scope = "The walk leaves app calls pending because it runs no external program for an app with tools.";
-                World::new(None)
+                if n_workers > 1 {
+                    let pending = || {
+                        let mut w = World::new_send(None);
+                        w.module_sources = module_sources.clone();
+                        w
+                    };
+                    WalkWorlds::Parallel((0..n_workers).map(|_| pending()).collect())
+                } else {
+                    let mut w = World::new(None);
+                    w.module_sources = module_sources;
+                    if collection {
+                        w.accounts = test_driver::offline_account(plan).map_err(Refusal::NoApp)?;
+                    }
+                    WalkWorlds::Serial(w)
+                }
             }
             None => {
                 let starts = carrying(app).map_err(Refusal::NoApp)?;
-                World::new(Some(Box::new(Process::start(starts())?)))
+                let mut w = World::new(Some(Box::new(Process::start(starts())?)));
+                w.module_sources = module_sources;
+                if collection {
+                    w.accounts = test_driver::offline_account(plan).map_err(Refusal::NoApp)?;
+                }
+                WalkWorlds::Serial(w)
             }
         },
     };
-    if calls && !walk_only {
-        // The app carrier only answers app sources. Contract's own calls go to the native
-        // model, where there is one (LLP 1172.025 A8).
-        world.module_sources =
-            plan.modules.iter().map(|m| plan.str(plan.source(m.source).name).to_owned()).collect();
-    }
-    if collection {
-        world.accounts = test_driver::offline_account(plan).map_err(Refusal::NoApp)?;
-    }
     let program = verification_program(session, app);
     let sidecar_props = properties::read_sidecar(app)?;
     if let Some((file, expanded)) = &program {
@@ -421,24 +513,45 @@ fn walked(
             .filter(|k| matches!(k, PropertyKind::After(_) | PropertyKind::Clock))
             .collect();
     }
-    let development =
-        || CoreEngine::compiled_for_verification(compiled, SESSION).map(kept_grid::engine::prepare);
-    let mut walk = match (calls, options.seed, options.built) {
-        _ if collection => {
+    let development = |reuse: &exact_core_engine::ForkReuse| {
+        CoreEngine::compiled_for_verification_with_reuse(compiled, SESSION, reuse)
+            .map(kept_grid::engine::prepare)
+    };
+    let mut walk = match (&mut worlds, calls, options.seed, options.built) {
+        (WalkWorlds::Serial(world), _, _, _) if collection => {
             let (platform, offline) = (options.platform, options.offline_images);
             let make = || test_driver::verification_collection(app, platform, offline);
-            walk::walk(&make, &mut world, &roots, &context, options)
+            walk::walk(&make, world, &roots, &context, options)
         }
-        (_, _, Built::Host(build)) => {
+        (WalkWorlds::Parallel(list), _, _, Built::Host(build)) => {
+            let bytes = plan.encode();
+            let bytes_ref: &[u8] = &bytes;
+            let make_worker = || move || build(bytes_ref, SESSION);
+            walk::walk_parallel(&make_worker, list, &roots, &context, options)
+        }
+        (WalkWorlds::Serial(world), _, _, Built::Host(build)) => {
             let bytes = plan.encode();
             let make = || build(&bytes, SESSION);
-            walk::walk(&make, &mut world, &roots, &context, options)
+            walk::walk(&make, world, &roots, &context, options)
         }
-        (false, Some(Seed::RestoresPanic), _) => {
-            let make = || development().map(seed::Panics);
-            walk::walk(&make, &mut world, &roots, &context, options)
+        (WalkWorlds::Serial(world), false, Some(Seed::RestoresPanic), _) => {
+            let reuse = exact_core_engine::ForkReuse::new();
+            let make = || development(&reuse).map(seed::Panics);
+            walk::walk(&make, world, &roots, &context, options)
         }
-        _ => walk::walk(&development, &mut world, &roots, &context, options),
+        (WalkWorlds::Parallel(list), _, _, _) => {
+            let make_worker = || {
+                let reuse = exact_core_engine::ForkReuse::new();
+                let development = &development;
+                move || development(&reuse)
+            };
+            walk::walk_parallel(&make_worker, list, &roots, &context, options)
+        }
+        (WalkWorlds::Serial(world), _, _, _) => {
+            let reuse = exact_core_engine::ForkReuse::new();
+            let make = || development(&reuse);
+            walk::walk(&make, world, &roots, &context, options)
+        }
     }
     .map_err(|error| match compiled.verification_refused() {
         true => Refusal::Unsupported(error),
@@ -460,16 +573,14 @@ fn walked(
         options.wanted()?;
         let (claim, urls, passed) = authored::check(test, sessions, walk_only && calls, &journal);
         if let Some(run) = passed {
-            walk.kept.authored(
-                test,
-                &run,
-                sessions,
-                compiled,
-                &context,
-                &mut world,
-                options,
-                walk.walked.states,
-            );
+            let (kept, states) = (&mut walk.kept, walk.walked.states);
+            let of = (test, &run, sessions, compiled);
+            match &mut worlds {
+                WalkWorlds::Serial(w) => kept.authored(of, &context, w, options, states),
+                WalkWorlds::Parallel(list) => {
+                    kept.authored(of, &context, &mut list[0], options, states)
+                }
+            }
         }
         props.push(claim);
         for route in urls.iter().filter_map(|url| table.matches(url)) {
@@ -488,9 +599,13 @@ fn walked(
     );
     claims.extend(walk.kept.claims(plan, &walk.walked));
     claims.push(facts::termination(termination, app, options.seed));
-    let left = !world.unanswered.is_empty();
+    let unanswered = match &mut worlds {
+        WalkWorlds::Serial(w) => std::mem::take(&mut w.unanswered),
+        WalkWorlds::Parallel(list) => std::mem::take(&mut list[0].unanswered),
+    };
+    let left = !unanswered.is_empty();
     if left {
-        let sources = Vec::from_iter(world.unanswered).join(", ");
+        let sources = Vec::from_iter(unanswered).join(", ");
         props.push(Claim::authored(
             "native-calls".into(),
             Outcome::NotProven {

@@ -6,6 +6,7 @@ use exact_session::{
     test_driver::{DirectAnswers, LocalRequest, NativeAnswers},
     Carrying, Issued, ModuleWorker,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// A verifier-owned provider for package calls. Requests and replies use
@@ -52,6 +53,14 @@ pub(crate) fn direct_sends(
     plan: &exact_plan::Plan,
     current: impl Fn() -> Option<Model> + Send + Sync + 'static,
 ) -> DirectAnswers {
+    direct_sends_tracked(plan, current, None)
+}
+
+pub(crate) fn direct_sends_tracked(
+    plan: &exact_plan::Plan,
+    current: impl Fn() -> Option<Model> + Send + Sync + 'static,
+    dirty: Option<Arc<AtomicBool>>,
+) -> DirectAnswers {
     let text = |id| plan.str(id).to_owned();
     // A name with a dot is a call on a native view, which the walk does not have.
     let sends = (plan.modules.iter())
@@ -62,6 +71,9 @@ pub(crate) fn direct_sends(
     Arc::new(move |source, args| {
         let (package, operation) = sends.get(source)?;
         let model = current()?;
+        if let Some(dirty) = &dirty {
+            dirty.store(true, Ordering::Release);
+        }
         let reply = model.lock().unwrap().direct_send(package, operation, args);
         reply.map(Reply::Called)
     })
@@ -95,11 +107,19 @@ pub(crate) fn bind(model: Model) -> NativeAnswers {
     Box::new(move |request| model.lock().unwrap().call(request))
 }
 
+pub(crate) fn bind_tracked(model: Model, dirty: Arc<AtomicBool>) -> NativeAnswers {
+    Box::new(move |request| {
+        dirty.store(true, Ordering::Release);
+        model.lock().unwrap().call(request)
+    })
+}
+
 pub(crate) struct Native {
     pub worker: ModuleWorker,
     // A script without imported operations drops its provider on both paths.
     pub model: Weak<State>,
     pub open: Open,
+    pub dirty: Arc<AtomicBool>,
 }
 
 impl Answers for Native {
@@ -117,6 +137,9 @@ impl Answers for Native {
     }
     fn reset(&mut self) {
         if let Some(model) = self.model.upgrade() {
+            if !self.dirty.swap(false, Ordering::AcqRel) && !model.is_poisoned() {
+                return;
+            }
             let fresh = (self.open)();
             let mut state = model.lock().unwrap_or_else(|error| error.into_inner());
             *state = fresh;
@@ -145,8 +168,59 @@ fn native_reset_recovers_after_a_model_panic() {
         worker: Box::new(|_, _, _| None),
         model: Arc::downgrade(&model),
         open: Arc::new(|| Box::new(Fragile(false))),
+        dirty: Arc::new(AtomicBool::new(false)),
     };
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| native.state_key())).is_err());
     native.reset();
     assert_eq!(native.state_key(), Some(vec![1]));
+}
+
+#[test]
+fn native_reset_skips_reopen_when_clean_and_reopens_after_call() {
+    struct Counter {
+        calls: u8,
+    }
+    impl NativeModel for Counter {
+        fn call(&mut self, _: LocalRequest) -> Result<Vec<u8>, CallFailure> {
+            self.calls += 1;
+            Ok(vec![self.calls])
+        }
+        fn state_key(&self) -> Vec<u8> {
+            vec![self.calls]
+        }
+    }
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let opens_cb = opens.clone();
+    let open: Open = Arc::new(move || {
+        opens_cb.fetch_add(1, Ordering::SeqCst);
+        Box::new(Counter { calls: 0 })
+    });
+    let model: Model = Arc::new(Mutex::new(open()));
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    let dirty = Arc::new(AtomicBool::new(false));
+    let answer = bind_tracked(model.clone(), dirty.clone());
+    let mut native =
+        Native { worker: Box::new(|_, _, _| None), model: Arc::downgrade(&model), open, dirty };
+
+    // Clean model: reset skips reopening.
+    native.reset();
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    assert_eq!(native.state_key(), Some(vec![0]));
+
+    // After a call mutates the model, reset reopens a fresh instance.
+    let _ = answer(LocalRequest {
+        id: 1,
+        package: "local/probe".into(),
+        operation: "step".into(),
+        args: Vec::new(),
+        before_wait: false,
+    });
+    assert_eq!(native.state_key(), Some(vec![1]));
+    native.reset();
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+    assert_eq!(native.state_key(), Some(vec![0]));
+
+    // Clean again: subsequent reset skips reopening.
+    native.reset();
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
 }

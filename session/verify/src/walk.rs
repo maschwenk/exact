@@ -14,7 +14,7 @@ use exact_core_engine::CanonicalCoreOptions;
 use exact_engine_api::{Deadline, Deadlines, Engine, Event, ScrollMotion, Verdict};
 use exact_session::{Carries, Provenance};
 use exact_session_verify_api::{Merge, Walked};
-use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Display, Formatter};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
@@ -165,13 +165,43 @@ struct Fork<E: Engine> {
     observed: Observed,
     writes: BTreeMap<String, String>,
     actions: Actions,
-    occluded: Vec<OccludedControl>,
+    shown: Result<key::Snapshot, String>,
     engine: E,
     released: Released<E::Capability>,
     declined_last: Option<String>,
 }
 
 type Ran<E> = Option<Result<(Vec<Input>, Fork<E>), String>>;
+
+struct ForkSummary {
+    observed: Observed,
+    writes: BTreeMap<String, String>,
+    actions: Actions,
+    shown: Result<key::Snapshot, String>,
+    deadline: Option<Deadline>,
+    canonical: Option<CanonicalState>,
+    released: crate::world::ReleasedSummary,
+    url_live: urls::LiveInfo,
+    declined_last: Option<String>,
+}
+
+enum PathOutcome {
+    Reached(Box<ForkSummary>),
+    Refused(String),
+    Panicked(String),
+}
+
+fn occluded_from(shown: &Result<key::Snapshot, String>) -> Vec<OccludedControl> {
+    match shown {
+        Ok(key::Snapshot::Core(snap)) => check_pointer_reachability(snap, &|_| (0.0, 0.0))
+            .occluded
+            .into_iter()
+            // Require at least one sample to hit a distinct live sibling (not pure off-screen clip).
+            .filter(|o| o.hits_observed.iter().any(|h| h.is_some()))
+            .collect(),
+        _ => vec![],
+    }
+}
 
 pub struct Context<'a> {
     pub native: Option<crate::native::Sessions>,
@@ -212,10 +242,10 @@ impl<'a> Context<'a> {
 
 impl Found {
     /// [`run`], keeping a panic of the engine as what that path does.
-    fn run<E, M>(
+    fn run<E, M, A>(
         &mut self,
         make: &M,
-        world: &mut World,
+        world: &mut World<A>,
         path: Vec<Input>,
         ctx: &Context<'_>,
         allow_refused: bool,
@@ -223,6 +253,7 @@ impl Found {
     where
         E: Carries + Provenance,
         M: Fn() -> Result<E, String>,
+        A: crate::Answers + ?Sized,
     {
         // A fork that ended an earlier process (a release build's child) is not run again.
         let named = crate::facts::joined(&path);
@@ -248,15 +279,16 @@ impl Found {
 
     /// Standing merge-falsification replay backstop (LLP 1196 D1a): replay one offered step
     /// from both merged prefixes and verify identical post-step observations and canonical bytes.
-    fn check_merge_falsification<E, M>(
+    fn check_merge_falsification<E, M, A>(
         &mut self,
         existing_idx: usize,
         merged_path: &[Input],
-        (make, world, ctx): (&M, &mut World, &Context<'_>),
+        (make, world, ctx): (&M, &mut World<A>, &Context<'_>),
         options: &Options,
     ) where
         E: Carries + Provenance,
         M: Fn() -> Result<E, String>,
+        A: crate::Answers + ?Sized,
     {
         let existing = &self.states[existing_idx];
         let probe = existing
@@ -272,19 +304,20 @@ impl Found {
         let mut p2 = merged_path.to_vec();
         p2.push(probe.clone());
 
-        let step = |p: &[Input], w: &mut World| -> Result<(Option<String>, u64, Vec<u8>), String> {
-            match run(make, w, p, ctx, true)? {
-                Ok(fork) => {
-                    let c = CanonicalState::from_core(
-                        fork.engine.read_engine().canonical(canonical_options(options.seed)),
-                        w.state_key().as_deref(),
-                        false,
-                    );
-                    Ok((fork.declined_last, fork.observed.key, c.bytes))
+        let step =
+            |p: &[Input], w: &mut World<A>| -> Result<(Option<String>, u64, Vec<u8>), String> {
+                match run(make, w, p, ctx, true)? {
+                    Ok(fork) => {
+                        let c = CanonicalState::from_core(
+                            fork.engine.read_engine().canonical(canonical_options(options.seed)),
+                            w.state_key().as_deref(),
+                            false,
+                        );
+                        Ok((fork.declined_last, fork.observed.key, c.bytes))
+                    }
+                    Err(why) => Ok((Some(why), 0, Vec::new())),
                 }
-                Err(why) => Ok((Some(why), 0, Vec::new())),
-            }
-        };
+            };
 
         match (step(&p1, world), step(&p2, world)) {
             (Ok(a), Ok(b)) if a == b => {}
@@ -299,18 +332,19 @@ impl Found {
     }
 
     /// Keep a state, unless the walk merges it with one it has or its budget is spent.
-    fn visit<E, M>(
+    fn visit<E, M, A>(
         &mut self,
-        (path, Fork { mut observed, writes, actions, occluded, engine, released, declined_last }): (
+        (path, Fork { mut observed, writes, actions, shown, engine, released, declined_last }): (
             Vec<Input>,
             Fork<E>,
         ),
         parent: Option<usize>,
-        (make, world, ctx): (&M, &mut World, &Context<'_>),
+        (make, world, ctx): (&M, &mut World<A>, &Context<'_>),
         options: &Options,
     ) where
         E: Carries + Provenance,
         M: Fn() -> Result<E, String>,
+        A: crate::Answers + ?Sized,
     {
         let accepted = declined_last.is_none();
         if let Some(why) = declined_last {
@@ -320,15 +354,24 @@ impl Found {
             if ctx.plan.timers.is_empty() { None } else { engine.read_engine().deadline() };
         let time = deadline.map(|d| (d.at_ms.to_bits(), d.now_ms.to_bits()));
         let mut merged = None;
+        let mut pending_key = None;
+        let mut exact_occluded = None;
         if options.merge == Merge::Key {
-            match self.seen.entry((observed.key, time)) {
-                Entry::Vacant(new) => {
-                    new.insert(self.states.len());
-                }
-                Entry::Occupied(had) => merged = Some(*had.get()),
+            let key = (observed.key, time);
+            if let Some(&existing) = self.seen.get(&key) {
+                merged = Some(existing);
+            } else {
+                pending_key = Some(key);
             }
         }
         if options.merge == Merge::ExactState {
+            match catch_unwind(AssertUnwindSafe(|| occluded_from(&shown))) {
+                Ok(occluded) => exact_occluded = Some(occluded),
+                Err(panic) => {
+                    self.panicked.push((path, panic_message(panic)));
+                    return;
+                }
+            }
             let force_collision = options.seed == Some(crate::Seed::ExactForceHashCollision);
             let mut canon = CanonicalState::from_core(
                 engine.read_engine().canonical(canonical_options(options.seed)),
@@ -374,6 +417,9 @@ impl Found {
         // Both indexes remember cut states so each counts once.
         let to = merged.unwrap_or(self.states.len());
         if to as u64 + self.kept.spent >= options.budget {
+            if let Some(key) = pending_key {
+                self.seen.insert(key, to);
+            }
             self.cut += u64::from(merged.is_none());
             return;
         }
@@ -387,24 +433,255 @@ impl Found {
         if merged.is_some() {
             return;
         }
+        let occluded = match exact_occluded {
+            Some(occluded) => occluded,
+            None => match catch_unwind(AssertUnwindSafe(|| occluded_from(&shown))) {
+                Ok(occluded) => occluded,
+                Err(panic) => {
+                    self.panicked.push((path, panic_message(panic)));
+                    return;
+                }
+            },
+        };
+        if let Some(key) = pending_key {
+            self.seen.insert(key, to);
+        }
         self.queue.push_back(to);
         if options.seed == Some(crate::Seed::SceneSkipsUnread) {
             observed.unread = None;
         }
         let state = Seen { path, observed, writes, occluded, deadline };
-        self.urls.check(&engine, &state, make, world, ctx, options.seed);
-        self.requests.check::<E, M>(&state, &released, make, world, ctx, options.seed);
+        let live = ctx.urls.live_info(&engine, shown.as_ref().is_ok_and(|s| s.draws()));
+        let url_out = urls::check_live(&live, &state, make, world, ctx, options.seed);
+        self.urls.apply(url_out);
+        self.requests.check::<E, M, A>(&state, &released, make, world, ctx, options.seed);
         self.kept.check(
             &state,
-            &released,
+            |name| released.sends(name),
             engine.read_engine(),
             world,
             ctx,
             options,
             to as u64 + 1,
         );
-        self.results.check::<E, M>(&state, &released, make, world, ctx, options);
+        self.results.check::<E, M, A>(&state, &released, make, world, ctx, options);
         self.states.push(state);
+    }
+
+    /// Parallel-walk equivalent of [`visit`]: records state & enqueues kept metadata for batch probing.
+    fn visit_summary<E, M, A>(
+        &mut self,
+        path: Vec<Input>,
+        summary: ForkSummary,
+        parent: Option<usize>,
+        (make, world, ctx): (&M, &mut World<A>, &Context<'_>),
+        options: &Options,
+        reached: Option<&exact_core_engine::CoreEngine>,
+        kept_meta: &mut Vec<(urls::LiveInfo, crate::world::ReleasedSummary)>,
+    ) where
+        E: Carries + Provenance,
+        M: Fn() -> Result<E, String>,
+        A: crate::Answers + ?Sized,
+    {
+        let ForkSummary {
+            mut observed,
+            writes,
+            actions,
+            shown,
+            deadline,
+            canonical,
+            released,
+            url_live,
+            declined_last,
+        } = summary;
+        let accepted = declined_last.is_none();
+        if let Some(why) = declined_last {
+            self.declined.push((path.clone(), why));
+        }
+        let time = deadline.map(|d| (d.at_ms.to_bits(), d.now_ms.to_bits()));
+        let mut merged = None;
+        let mut pending_key = None;
+        let mut exact_occluded = None;
+        if options.merge == Merge::Key {
+            let key = (observed.key, time);
+            if let Some(&existing) = self.seen.get(&key) {
+                merged = Some(existing);
+            } else {
+                pending_key = Some(key);
+            }
+        }
+        if options.merge == Merge::ExactState {
+            match catch_unwind(AssertUnwindSafe(|| occluded_from(&shown))) {
+                Ok(occluded) => exact_occluded = Some(occluded),
+                Err(panic) => {
+                    self.panicked.push((path, panic_message(panic)));
+                    return;
+                }
+            }
+            let mut canon = canonical.expect("canonical state collected for ExactState");
+            if let Some(sym) = ctx.symmetry.as_ref().filter(|s| s.report.eligible()) {
+                let orbit = orbit_state_for(&writes, sym);
+                let rep = canonicalize_orbit(&orbit);
+                for (entity, k) in &rep.distinct_ids {
+                    let e = self.orbit_max_k.entry(entity.clone()).or_insert(0);
+                    *e = (*e).max(*k);
+                }
+                self.orbit_max_stored = self.orbit_max_stored.max(rep.stored_ids);
+                if !rep.distinct_ids.is_empty() {
+                    canon.bytes.extend_from_slice(&rep.bytes);
+                }
+            }
+            for name in &canon.opaque {
+                self.exact_degraded.insert(format!("opaque: {name}"));
+            }
+            for name in &canon.boundary_violations {
+                self.exact_degraded.insert(format!("non-quiescent boundary: {name}"));
+            }
+            if let Some(existing_idx) = self.exact.lookup_or_insert(canon, self.states.len()) {
+                let sample = matches!(
+                    options.seed,
+                    Some(crate::Seed::ExactForceFalsificationSample | crate::Seed::ExactLossySlot)
+                ) || self.exact.merges() <= 8
+                    || self.exact.merges() % 16 == 0;
+                if sample && existing_idx < self.states.len() {
+                    self.check_merge_falsification(
+                        existing_idx,
+                        &path,
+                        (make, world, ctx),
+                        options,
+                    );
+                }
+                merged = Some(existing_idx);
+            }
+        }
+        let to = merged.unwrap_or(self.states.len());
+        if to as u64 + self.kept.spent >= options.budget {
+            if let Some(key) = pending_key {
+                self.seen.insert(key, to);
+            }
+            self.cut += u64::from(merged.is_none());
+            return;
+        }
+        if let Some(parent) = parent.filter(|_| accepted && !ctx.after.is_empty()) {
+            let input = path.last().expect("an input after launch").clone();
+            let arrival = Arrival { parent, to, input, key: observed.key, actions };
+            if ctx.after.iter().any(|kind| arrival.triggers(kind)) {
+                self.arrivals.push(arrival);
+            }
+        }
+        if merged.is_some() {
+            return;
+        }
+        let occluded = match exact_occluded {
+            Some(occluded) => occluded,
+            None => match catch_unwind(AssertUnwindSafe(|| occluded_from(&shown))) {
+                Ok(occluded) => occluded,
+                Err(panic) => {
+                    self.panicked.push((path, panic_message(panic)));
+                    return;
+                }
+            },
+        };
+        if let Some(key) = pending_key {
+            self.seen.insert(key, to);
+        }
+        self.queue.push_back(to);
+        if options.seed == Some(crate::Seed::SceneSkipsUnread) {
+            observed.unread = None;
+        }
+        let state = Seen { path, observed, writes, occluded, deadline };
+        // Its cells spend the walk's budget, so they run here, in the order of the walk.
+        if let Some(reached) = reached {
+            let sends = |name: &str| released.sends(name);
+            self.kept.check(&state, sends, reached, world, ctx, options, to as u64 + 1);
+        }
+        self.states.push(state);
+        kept_meta.push((url_live, released));
+    }
+
+    fn finish<A: crate::Answers + ?Sized>(
+        mut self,
+        roots: &[String],
+        world: &World<A>,
+        ctx: &Context<'_>,
+        options: &Options,
+        start: Instant,
+    ) -> Walk {
+        if options.seed == Some(crate::Seed::CutClaimsWhole) {
+            self.cut = 0;
+        }
+        let deepest = self.states.iter().map(|s| depth(&s.path)).max().unwrap_or(0);
+        let mut walked = Walked {
+            roots: roots.to_vec(),
+            depth: options.depth,
+            budget: options.budget,
+            states: self.states.len() as u64,
+            deepest,
+            events: self.events,
+            cut: self.cut,
+            merge: options.merge,
+            exact_degraded: self.exact_degraded.into_iter().collect(),
+            varied: vec![
+                "a press on each control that takes one".into(),
+                "a scroll to the end of each list and scroll view".into(),
+                "Back".into(),
+                "each declared route's URL, opened from launch".into(),
+            ],
+            fixed: world.fixed(),
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        };
+        let mut orbit_scope = None;
+        if options.merge == Merge::ExactState {
+            walked.fixed.push(
+                "process statics fixed across walk; read-only door journal (`Interim.turns`) excluded"
+                    .into(),
+            );
+            if let Some(sym) = ctx.symmetry.as_ref().filter(|s| s.report.eligible()) {
+                let k = self.orbit_max_k.values().copied().max().unwrap_or(0);
+                let entities = sym
+                    .report
+                    .entities
+                    .iter()
+                    .map(|e| format!("Id<{e}>"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let scope = format!(
+                    "bounded; symmetric in {entities} up to k={k}, <= {} stored ids; assumes runner equivariance under Id<T> renaming",
+                    self.orbit_max_stored
+                );
+                walked.fixed.push(scope.clone());
+                orbit_scope = Some(scope);
+            }
+        }
+        if !ctx.plan.timers.is_empty() {
+            walked.fixed.retain(|what| what != "time");
+            walked.fixed.push("the clock moves only to the next deadline".into());
+            walked.varied.push("advance to the next engine deadline for declared timers".into());
+        }
+        let scene_limits = self
+            .states
+            .iter()
+            .filter_map(|s| s.observed.unread.as_deref())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|why| format!("unread scene part: {why}"))
+            .collect();
+        Walk {
+            states: self.states,
+            arrivals: self.arrivals,
+            refused: self.refused,
+            panicked: self.panicked,
+            declined: self.declined,
+            walked,
+            scene_limits,
+            orbit_scope,
+            urls: self.urls,
+            requests: self.requests,
+            kept: self.kept,
+            results: self.results,
+            #[cfg(test)]
+            timer_steps: self.timer_steps,
+        }
     }
 }
 
@@ -427,9 +704,9 @@ fn depth(path: &[Input]) -> u32 {
 }
 
 /// Walk from each root within `options`' bound.
-pub fn walk<E, M>(
+pub fn walk<E, M, A>(
     make: &M,
-    world: &mut World,
+    world: &mut World<A>,
     roots: &[String],
     ctx: &Context<'_>,
     options: &Options,
@@ -437,6 +714,7 @@ pub fn walk<E, M>(
 where
     E: Carries + Provenance,
     M: Fn() -> Result<E, String>,
+    A: crate::Answers + ?Sized,
 {
     let start = Instant::now();
     let make = &|| {
@@ -488,88 +766,387 @@ where
             }
         }
     }
-    if options.seed == Some(crate::Seed::CutClaimsWhole) {
-        found.cut = 0;
+    Ok(found.finish(roots, world, ctx, options, start))
+}
+
+pub(crate) fn worker_stack_size() -> usize {
+    std::env::var("RUST_MIN_STACK")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(64 * 1024 * 1024)
+        .max(16 * 1024 * 1024)
+}
+
+fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "a panic without a message".into())
+}
+
+fn par_map<T, R, S, F, Init>(
+    worlds: &mut [World<dyn crate::Answers + Send>],
+    items: &[T],
+    init_worker: &Init,
+    f: F,
+) -> Result<Vec<R>, String>
+where
+    T: Sync,
+    R: Send,
+    Init: Fn() -> S + Sync,
+    F: Fn(&T, &mut World<dyn crate::Answers + Send>, &S) -> Result<R, String> + Sync,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
     }
-    let deepest = found.states.iter().map(|s| depth(&s.path)).max().unwrap_or(0);
-    let mut walked = Walked {
-        roots: roots.to_vec(),
-        depth: options.depth,
-        budget: options.budget,
-        states: found.states.len() as u64,
-        deepest,
-        events: found.events,
-        cut: found.cut,
-        merge: options.merge,
-        exact_degraded: found.exact_degraded.into_iter().collect(),
-        varied: vec![
-            "a press on each control that takes one".into(),
-            "a scroll to the end of each list and scroll view".into(),
-            "Back".into(),
-            "each declared route's URL, opened from launch".into(),
-        ],
-        fixed: world.fixed(),
-        elapsed_ms: start.elapsed().as_millis() as u64,
-    };
-    let mut orbit_scope = None;
-    if options.merge == Merge::ExactState {
-        walked.fixed.push(
-            "process statics fixed across walk; read-only door journal (`Interim.turns`) excluded"
-                .into(),
-        );
-        if let Some(sym) = ctx.symmetry.as_ref().filter(|s| s.report.eligible()) {
-            let k = found.orbit_max_k.values().copied().max().unwrap_or(0);
-            let entities = sym
-                .report
-                .entities
-                .iter()
-                .map(|e| format!("Id<{e}>"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let scope = format!(
-                "bounded; symmetric in {entities} up to k={k}, <= {} stored ids; assumes runner equivariance under Id<T> renaming", found.orbit_max_stored
-            );
-            walked.fixed.push(scope.clone());
-            orbit_scope = Some(scope);
+    if worlds.len() <= 1 || items.len() == 1 {
+        let state = init_worker();
+        return items.iter().map(|item| f(item, &mut worlds[0], &state)).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let first_err = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let n = items.len();
+    let n_workers = worlds.len().min(n);
+    let stack = worker_stack_size();
+    let f_ref = &f;
+    let next_ref = &next;
+    let first_err_ref = &first_err;
+    let mut per_worker: Vec<Result<Vec<(usize, R)>, (usize, String)>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_workers);
+        for (wi, world) in worlds[..n_workers].iter_mut().enumerate() {
+            let handle = std::thread::Builder::new()
+                .name(format!("exact-verify-{wi}"))
+                .stack_size(stack)
+                .spawn_scoped(s, move || {
+                    let state = init_worker();
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n || i >= first_err_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        match f_ref(&items[i], world, &state) {
+                            Ok(val) => local.push((i, val)),
+                            Err(err) => {
+                                first_err_ref.fetch_min(i, std::sync::atomic::Ordering::AcqRel);
+                                return Err((i, err));
+                            }
+                        }
+                    }
+                    Ok(local)
+                })
+                .expect("spawn exact-verify worker");
+            handles.push(handle);
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| Err((usize::MAX, "verify worker panicked".into())))
+            })
+            .collect()
+    });
+    let mut earliest_err: Option<(usize, String)> = None;
+    let mut slots: Vec<Option<R>> = (0..n).map(|_| None).collect();
+    for chunk in per_worker.drain(..) {
+        match chunk {
+            Ok(pairs) => {
+                if earliest_err.is_none() {
+                    for (i, val) in pairs {
+                        slots[i] = Some(val);
+                    }
+                }
+            }
+            Err((idx, msg)) => {
+                if earliest_err.as_ref().is_none_or(|(best, _)| idx < *best) {
+                    earliest_err = Some((idx, msg));
+                }
+            }
         }
     }
-    if !ctx.plan.timers.is_empty() {
-        walked.fixed.retain(|what| what != "time");
-        walked.fixed.push("the clock moves only to the next deadline".into());
-        walked.varied.push("advance to the next engine deadline for declared timers".into());
+    if let Some((_, msg)) = earliest_err {
+        return Err(msg);
     }
-    let scene_limits = found
-        .states
-        .iter()
-        .filter_map(|s| s.observed.unread.as_deref())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|why| format!("unread scene part: {why}"))
-        .collect();
-    Ok(Walk {
-        states: found.states,
-        arrivals: found.arrivals,
-        refused: found.refused,
-        panicked: found.panicked,
-        declined: found.declined,
-        walked,
-        scene_limits,
-        orbit_scope,
-        urls: found.urls,
-        requests: found.requests,
-        kept: found.kept,
-        results: found.results,
-        #[cfg(test)]
-        timer_steps: found.timer_steps,
-    })
+    Ok(slots.into_iter().map(|v| v.expect("all items processed")).collect())
+}
+
+fn run_path_summary<E, M, A>(
+    make: &M,
+    world: &mut World<A>,
+    path: &[Input],
+    ctx: &Context<'_>,
+    options: &Options,
+    allow_refused: bool,
+) -> Result<PathOutcome, String>
+where
+    E: Carries + Provenance,
+    M: Fn() -> Result<E, String>,
+    A: crate::Answers + ?Sized,
+{
+    let named = crate::facts::joined(path);
+    if let Some(message) = ctx.journal.panicked(&named) {
+        return Ok(PathOutcome::Panicked(message.clone()));
+    }
+    let ran = catch_unwind(AssertUnwindSafe(|| run(make, world, path, ctx, allow_refused)));
+    match ran {
+        Ok(Ok(Ok(fork))) => {
+            let deadline = if ctx.plan.timers.is_empty() {
+                None
+            } else {
+                fork.engine.read_engine().deadline()
+            };
+            let canonical = (options.merge == Merge::ExactState).then(|| {
+                let force_collision = options.seed == Some(crate::Seed::ExactForceHashCollision);
+                CanonicalState::from_core(
+                    fork.engine.read_engine().canonical(canonical_options(options.seed)),
+                    world.state_key().as_deref(),
+                    force_collision,
+                )
+            });
+            let released = crate::world::ReleasedSummary::from_released::<E>(&fork.released);
+            let url_live =
+                ctx.urls.live_info(&fork.engine, fork.shown.as_ref().is_ok_and(|s| s.draws()));
+            Ok(PathOutcome::Reached(Box::new(ForkSummary {
+                observed: fork.observed,
+                writes: fork.writes,
+                actions: fork.actions,
+                shown: fork.shown,
+                deadline,
+                canonical,
+                released,
+                url_live,
+                declined_last: fork.declined_last,
+            })))
+        }
+        Ok(Ok(Err(why))) => Ok(PathOutcome::Refused(why)),
+        Ok(Err(err)) => Err(err),
+        Err(panic) => {
+            let message = panic.downcast_ref::<String>().cloned();
+            let message = message.or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()));
+            Ok(PathOutcome::Panicked(message.unwrap_or_else(|| "a panic without a message".into())))
+        }
+    }
+}
+
+/// Deterministic multi-core walk over `worlds`: parallelizes roots, BFS frontier waves
+/// (in bounded chunks to keep peak memory small), and all per-kept-state probes (`urls`,
+/// `requests`/`call_failures`, `results`/`call_ordering`), reducing every result in exact
+/// sequential order so the receipt matches a single-threaded walk.
+pub fn walk_parallel<E, F, M>(
+    make_worker: &F,
+    worlds: &mut [World<dyn crate::Answers + Send>],
+    roots: &[String],
+    ctx: &Context<'_>,
+    options: &Options,
+) -> Result<Walk, String>
+where
+    E: Carries + Provenance,
+    F: Fn() -> M + Sync,
+    M: Fn() -> Result<E, String>,
+{
+    let main_make_raw = make_worker();
+    if worlds.len() <= 1 || ctx.journal.is_active() {
+        return walk(&main_make_raw, &mut worlds[0], roots, ctx, options);
+    }
+    let start = Instant::now();
+    let main_make = &|| {
+        options.wanted()?;
+        main_make_raw()
+    };
+    let init_worker = || {
+        let local = make_worker();
+        move || {
+            options.wanted()?;
+            local()
+        }
+    };
+    let mut found = Found::default();
+    let allow_refused = options.merge == Merge::ExactState;
+    let mut kept_meta: Vec<(urls::LiveInfo, crate::world::ReleasedSummary)> = Vec::new();
+    let keeper = (!ctx.plan.kept_mutations.is_empty()).then(main_make).transpose()?;
+    let reached = keeper.as_ref().map(|engine| engine.read_engine());
+
+    // Stage 1: Roots in parallel, visited in exact original root order.
+    let root_paths: Vec<Vec<Input>> = roots.iter().map(|u| vec![Input::Open(u.clone())]).collect();
+    let root_outcomes = par_map(worlds, &root_paths, &init_worker, |path, w, make| {
+        run_path_summary(make, w, path, ctx, options, false)
+    })?;
+    for (url, (path, outcome)) in roots.iter().zip(root_paths.into_iter().zip(root_outcomes)) {
+        match outcome {
+            PathOutcome::Reached(summary) => {
+                found.visit_summary(
+                    path,
+                    *summary,
+                    None,
+                    (main_make, &mut worlds[0], ctx),
+                    options,
+                    reached,
+                    &mut kept_meta,
+                );
+            }
+            PathOutcome::Refused(why) => found.refused.push((url.clone(), why)),
+            PathOutcome::Panicked(msg) => found.panicked.push((path, msg)),
+        }
+    }
+
+    // Stage 2: BFS frontier waves in parallel, processed in bounded chunks so discarded
+    // snapshots are freed promptly while preserving exact sequential (parent, input) order.
+    let wave_chunk = (worlds.len() * 16).max(64);
+    while !found.queue.is_empty() {
+        let wave_states: Vec<usize> = found.queue.drain(..).collect();
+        let mut wave_tasks: Vec<(usize, Vec<Input>)> = Vec::new();
+        for at in wave_states {
+            if depth(&found.states[at].path) >= options.depth {
+                continue;
+            }
+            let state = &found.states[at];
+            let presses = state.observed.presses.iter().map(|&n| Input::Press(n));
+            let scrolls = state.observed.scrolls.iter().map(|&n| Input::Scroll(n));
+            let timer = if options.seed == Some(crate::Seed::TimerSkipsDeadline) {
+                None
+            } else {
+                state.deadline.map(|d| Input::Timer((d.at_ms - d.now_ms).max(0.)))
+            };
+            #[cfg(test)]
+            let duplicate =
+                timer.clone().filter(|_| options.seed == Some(crate::Seed::TimerExtraInput));
+            #[cfg(not(test))]
+            let duplicate = None;
+            let offered = presses.chain(scrolls).chain([Input::Back]).chain(timer).chain(duplicate);
+            for input in offered {
+                found.events += 1;
+                #[cfg(test)]
+                if matches!(input, Input::Timer(_)) {
+                    found.timer_steps += 1;
+                }
+                let mut path = state.path.clone();
+                path.push(input);
+                wave_tasks.push((at, path));
+            }
+        }
+        if wave_tasks.is_empty() {
+            break;
+        }
+        let mut iter = wave_tasks.into_iter();
+        loop {
+            let chunk: Vec<(usize, Vec<Input>)> = iter.by_ref().take(wave_chunk).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let outcomes = par_map(worlds, &chunk, &init_worker, |(_, path), w, make| {
+                run_path_summary(make, w, path, ctx, options, allow_refused)
+            })?;
+            for ((at, path), outcome) in chunk.into_iter().zip(outcomes) {
+                match outcome {
+                    PathOutcome::Reached(summary) => {
+                        found.visit_summary(
+                            path,
+                            *summary,
+                            Some(at),
+                            (main_make, &mut worlds[0], ctx),
+                            options,
+                            reached,
+                            &mut kept_meta,
+                        );
+                    }
+                    PathOutcome::Refused(why) => found.declined.push((path, why)),
+                    PathOutcome::Panicked(msg) => found.panicked.push((path, msg)),
+                }
+            }
+        }
+    }
+
+    // Stage 3: All per-kept-state probes (URLs, call failures, HTTP failures, call ordering,
+    // HTTP ordering) in one work-stealing batch, reduced in exact deterministic state/ticket order.
+    enum ProbeJob {
+        Url(usize),
+        CallFailure(crate::call_failures::CallFailureJob),
+        HttpFailure(requests::HttpFailureJob),
+        CallOrdering(crate::call_ordering::CallOrderingJob),
+        HttpOrdering(results::HttpOrderingJob),
+    }
+    enum ProbeOutcome {
+        Url(urls::UrlOutcome),
+        CallFailure(crate::call_failures::CallFailureOutcome),
+        HttpFailure(requests::HttpFailureOutcome),
+        CallOrdering(crate::call_ordering::CallOrderingOutcome),
+        HttpOrdering(results::HttpOrderingOutcome),
+    }
+    found.requests.set_seed(options.seed);
+    let mut jobs: Vec<ProbeJob> = Vec::new();
+    for (state_idx, (_, released)) in kept_meta.iter().enumerate() {
+        jobs.push(ProbeJob::Url(state_idx));
+        let mut cf = Vec::new();
+        found.requests.app.plan_jobs(state_idx, &released.calls, ctx, options.seed, &mut cf);
+        jobs.extend(cf.into_iter().map(ProbeJob::CallFailure));
+        let mut hf = Vec::new();
+        found.requests.plan_http_jobs(state_idx, released, ctx, options.seed, &mut hf);
+        jobs.extend(hf.into_iter().map(ProbeJob::HttpFailure));
+        let mut co = Vec::new();
+        found.results.app.plan_jobs(state_idx, &found.states[state_idx], &released.calls, &mut co);
+        jobs.extend(co.into_iter().map(ProbeJob::CallOrdering));
+        let mut ho = Vec::new();
+        found.results.plan_http_jobs(state_idx, &found.states[state_idx], released, &mut ho);
+        jobs.extend(ho.into_iter().map(ProbeJob::HttpOrdering));
+    }
+    let states_ref = &found.states;
+    let kept_ref = &kept_meta;
+    let probe_outcomes =
+        par_map(worlds, &jobs, &init_worker, |job, w, make| {
+            options.wanted()?;
+            Ok(match job {
+                ProbeJob::Url(idx) => ProbeOutcome::Url(urls::check_live(
+                    &kept_ref[*idx].0,
+                    &states_ref[*idx],
+                    make,
+                    w,
+                    ctx,
+                    options.seed,
+                )),
+                ProbeJob::CallFailure(j) => ProbeOutcome::CallFailure(
+                    crate::call_failures::run_job(j, states_ref, make, w, ctx, options.seed),
+                ),
+                ProbeJob::HttpFailure(j) => ProbeOutcome::HttpFailure(requests::run_http_job(
+                    j,
+                    states_ref,
+                    make,
+                    w,
+                    ctx,
+                    options.seed,
+                )),
+                ProbeJob::CallOrdering(j) => ProbeOutcome::CallOrdering(
+                    crate::call_ordering::run_job(j, states_ref, make, w, ctx, options),
+                ),
+                ProbeJob::HttpOrdering(j) => ProbeOutcome::HttpOrdering(results::run_http_job(
+                    j, states_ref, make, w, ctx, options,
+                )),
+            })
+        })?;
+    for outcome in probe_outcomes {
+        match outcome {
+            ProbeOutcome::Url(o) => found.urls.apply(o),
+            ProbeOutcome::CallFailure(o) => found.requests.app.apply(o),
+            ProbeOutcome::HttpFailure(o) => found.requests.apply_http(o),
+            ProbeOutcome::CallOrdering(o) => found.results.app.apply(o),
+            ProbeOutcome::HttpOrdering(o) => found.results.apply_http(o),
+        }
+    }
+
+    // Merge worker world summaries (unanswered sources, kept replies) into worlds[0].
+    let (first, rest) = worlds.split_first_mut().expect("at least one worker world");
+    for w in rest {
+        let taken = std::mem::take(w);
+        first.merge_from(taken);
+    }
+    Ok(found.finish(roots, first, ctx, options, start))
 }
 
 /// Build a fresh engine and replay `path`: the state it reaches, or why its last input
 /// reached none (a refused open, or an input the engine did not accept). An earlier input
 /// that is not accepted is an error: its path was accepted when the walk found it.
-fn run<E, M>(
+fn run<E, M, A>(
     make: &M,
-    world: &mut World,
+    world: &mut World<A>,
     path: &[Input],
     ctx: &Context<'_>,
     allow_refused: bool,
@@ -577,6 +1154,7 @@ fn run<E, M>(
 where
     E: Carries + Provenance,
     M: Fn() -> Result<E, String>,
+    A: crate::Answers + ?Sized,
 {
     let mut engine = make()?;
     let (released, declined_last) = match drive_calls_inner(
@@ -590,37 +1168,28 @@ where
         Err(why) => return Ok(Err(why)),
     };
     let _ = engine.resize(exact_engine_api::DEFAULT_VIEWPORT);
-    let (observed, writes, actions, occluded) =
-        observe_full(&mut engine, released.key(), world.state_key().as_deref(), ctx)?;
-    Ok(Ok(Fork { observed, writes, actions, occluded, engine, released, declined_last }))
+    let (observed, writes, actions, shown) =
+        observe_core(&mut engine, released.key(), world.state_key().as_deref(), ctx)?;
+    Ok(Ok(Fork { observed, writes, actions, shown, engine, released, declined_last }))
 }
 
 pub fn observe<E>(engine: &mut E, work: key::Work, ctx: &Context<'_>) -> Result<Observed, String>
 where
     E: Engine + Provenance,
 {
-    observe_full(engine, work, None, ctx).map(|(obs, ..)| obs)
+    observe_core(engine, work, None, ctx).map(|(obs, ..)| obs)
 }
 
-pub(crate) fn observe_full<E>(
+fn observe_core<E>(
     engine: &mut E,
     work: key::Work,
     provider: Option<&[u8]>,
     ctx: &Context<'_>,
-) -> Result<(Observed, BTreeMap<String, String>, Actions, Vec<OccludedControl>), String>
+) -> Result<(Observed, BTreeMap<String, String>, Actions, Result<key::Snapshot, String>), String>
 where
     E: Engine + Provenance,
 {
     let shown = ctx.schema.read(engine.read_engine());
-    let occluded = match &shown {
-        Ok(key::Snapshot::Core(snap)) => check_pointer_reachability(snap, &|_| (0.0, 0.0))
-            .occluded
-            .into_iter()
-            // Require at least one sample to hit a distinct live sibling (not pure off-screen clip).
-            .filter(|o| o.hits_observed.iter().any(|h| h.is_some()))
-            .collect(),
-        _ => vec![],
-    };
     let turns = engine.turns(0);
     let actions = turns
         .last()
@@ -637,48 +1206,64 @@ where
     }
     let observed = key::observe(
         engine.url(),
-        shown,
+        shown.as_ref(),
         pairs.into_iter(),
         work,
         provider,
         ctx.router,
         engine.read_engine().scrollable(),
     )?;
-    Ok((observed, writes, actions, occluded))
+    Ok((observed, writes, actions, shown))
 }
 
-pub fn drive<E>(
+pub(crate) fn observe_full<E>(
     engine: &mut E,
-    world: &mut World,
+    work: key::Work,
+    provider: Option<&[u8]>,
+    ctx: &Context<'_>,
+) -> Result<(Observed, BTreeMap<String, String>, Actions, Vec<OccludedControl>), String>
+where
+    E: Engine + Provenance,
+{
+    let (observed, writes, actions, _shown) = observe_core(engine, work, provider, ctx)?;
+    Ok((observed, writes, actions, vec![]))
+}
+
+pub fn drive<E, A>(
+    engine: &mut E,
+    world: &mut World<A>,
     path: &[Input],
 ) -> Result<Result<Released<E::Capability>, String>, String>
 where
     E: Carries + Provenance,
+    A: crate::Answers + ?Sized,
 {
     drive_calls(engine, world, path, CallReleases::default())
 }
 
-pub fn drive_calls<E>(
+pub fn drive_calls<E, A>(
     engine: &mut E,
-    world: &mut World,
+    world: &mut World<A>,
     path: &[Input],
     calls: CallReleases<E::Capability>,
 ) -> Result<Result<Released<E::Capability>, String>, String>
 where
     E: Carries + Provenance,
+    A: crate::Answers + ?Sized,
 {
     Ok(drive_calls_inner(engine, world, path, calls, false)?.map(|(work, _)| work))
 }
 
-fn drive_calls_inner<E>(
+fn drive_calls_inner<E, A>(
     engine: &mut E,
-    world: &mut World,
+    world: &mut World<A>,
     path: &[Input],
     calls: CallReleases<E::Capability>,
     allow_refused: bool,
 ) -> Result<Result<(Released<E::Capability>, Option<String>), String>, String>
 where
     E: Carries + Provenance,
+    A: crate::Answers + ?Sized,
 {
     world.reset();
     let mut work = Released::default();

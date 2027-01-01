@@ -1012,11 +1012,20 @@ impl crate::startup::SuiteBuild {
         let module = self.module(app, plan, map, keeps_secrets(None, mode), mode)?;
         match (module, native) {
             (Module::Withheld, None) => Ok(None),
-            (module, None) => answers(module, plan, None, mode),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            (Module::TypeScript(bytes), Some(provider)) => Ok(Some(
-                script(plan, bytes, None, Some(provider), Vec::new())?.withholding(),
+            (Module::TypeScript(bytes), native) => Ok(Some(
+                script_with_cache(
+                    plan,
+                    bytes,
+                    None,
+                    native,
+                    Vec::new(),
+                    self.transcripts.clone(),
+                    self.verified_modules.clone(),
+                )?
+                .withholding(),
             )),
+            (module, None) => answers(module, plan, None, mode),
             _ => Err(
                 "a provider answers package calls from app.ts, and this app's calls run elsewhere"
                     .into(),
@@ -1039,12 +1048,18 @@ impl crate::startup::SuiteBuild {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         match module {
             Module::TypeScript(bytes) => {
-                let script = script(
+                let has_clock = faults.is_some_and(|table| table.lock().clock.is_some());
+                let transcripts = (!has_clock && mode.is_verification())
+                    .then(|| self.transcripts.clone())
+                    .flatten();
+                let script = script_with_cache(
                     plan,
                     bytes,
                     faults,
                     self.native.as_ref().map(|open| open()),
                     Vec::new(),
+                    transcripts,
+                    self.verified_modules.clone(),
                 )?;
                 if !mode.is_verification() {
                     let actor = actor(map);
@@ -1187,6 +1202,19 @@ fn script(
     native: Option<crate::test_driver::NativeAnswers>,
     direct: Vec<exact_library_session::Library>,
 ) -> Result<crate::scripts::Script, String> {
+    script_with_cache(plan, bytes, faults, native, direct, None, None)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn script_with_cache(
+    plan: &exact_plan::Plan,
+    bytes: Vec<u8>,
+    faults: Option<&Faults>,
+    native: Option<crate::test_driver::NativeAnswers>,
+    direct: Vec<exact_library_session::Library>,
+    transcripts: Option<Arc<exact_js_ibex::carrier::TranscriptCache>>,
+    verified_modules: Option<Arc<exact_js_ibex::VerifiedModuleCache>>,
+) -> Result<crate::scripts::Script, String> {
     let mut names = HashMap::new();
     for m in crate::test_faults::imported_modules(plan) {
         let key = (
@@ -1222,7 +1250,17 @@ fn script(
     });
     let secrets = crate::test_faults::KeptSecrets(faults.cloned());
     let clock = faults.and_then(|table| table.lock().clock.clone());
-    crate::scripts::Script::start(plan.encode(), bytes, local, secrets, clock, direct, streams)
+    crate::scripts::Script::start_with_cache(
+        plan.encode(),
+        bytes,
+        local,
+        secrets,
+        clock,
+        direct,
+        streams,
+        transcripts,
+        verified_modules,
+    )
 }
 
 fn inline_carrier(running: impl FnOnce(ModuleNotice) -> Running, tell: Tell) -> Hostless {

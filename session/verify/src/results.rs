@@ -72,20 +72,187 @@ pub(crate) fn retired_verdict(verdict: Verdict) -> bool {
     )
 }
 
-impl Checks {
-    pub fn check<E, M>(
-        &mut self,
-        seen: &walk::Seen,
-        work: &Released<E::Capability>,
-        make: &M,
-        world: &mut World,
-        ctx: &walk::Context<'_>,
-        options: &Options,
-    ) where
-        E: Carries + Provenance,
-        M: Fn() -> Result<E, String>,
+pub(crate) struct HttpOrderingJob {
+    pub state_idx: usize,
+    pub ticket: u64,
+    pub newer: Work<exact_engine_api::CapabilityInfo>,
+    pub older: Option<(u64, Work<exact_engine_api::CapabilityInfo>)>,
+}
+
+#[derive(Default)]
+pub(crate) struct HttpOrderingOutcome {
+    pub late: u64,
+    pub duplicates: u64,
+    pub pairs: u64,
+    pub retired: u64,
+    pub fault: Option<(String, Fault)>,
+    #[cfg(test)]
+    pub forks: u64,
+    #[cfg(test)]
+    pub arrivals: u64,
+}
+
+pub(crate) fn run_http_job<E, M, A>(
+    job: &HttpOrderingJob,
+    states: &[walk::Seen],
+    make: &M,
+    world: &mut World<A>,
+    ctx: &walk::Context<'_>,
+    options: &Options,
+) -> HttpOrderingOutcome
+where
+    E: Carries + Provenance,
+    M: Fn() -> Result<E, String>,
+    A: crate::Answers + ?Sized,
+{
+    let seen = &states[job.state_idx];
+    probe_http_one(seen, job.ticket, &job.newer, job.older.as_ref(), make, world, ctx, options)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_http_one<E, M, A>(
+    seen: &walk::Seen,
+    ticket: u64,
+    newer: &Work<exact_engine_api::CapabilityInfo>,
+    older: Option<&(u64, Work<exact_engine_api::CapabilityInfo>)>,
+    make: &M,
+    world: &mut World<A>,
+    ctx: &walk::Context<'_>,
+    options: &Options,
+) -> HttpOrderingOutcome
+where
+    E: Carries + Provenance,
+    M: Fn() -> Result<E, String>,
+    A: crate::Answers + ?Sized,
+{
+    let name = format!("single result for ticket {ticket} after {}", facts::joined(&seen.path));
+    let mut out = HttpOrderingOutcome::default();
+    let run = || -> Result<(), Fault> {
+        let mut engine = make()?;
+        #[cfg(test)]
+        {
+            out.forks += 1;
+        }
+        let mut released = walk::drive(&mut engine, world, &seen.path)??;
+        if seen.path.len() <= options.depth as usize {
+            let tick = Event::Clock { by_ms: Some(0.) };
+            if walk::post(&mut engine, tick) == Verdict::Accepted {
+                out.late += 1;
+            }
+            world.settle(&mut engine, &mut released)?;
+        }
+        let mut deliver = |duplicate| {
+            let reply = packet(ctx.plan, newer, false);
+            let redirect = if duplicate && options.seed == Some(Seed::ResultRedirectsDuplicate) {
+                released.pending.keys().next().copied()
+            } else {
+                None
+            };
+            out.duplicates += u64::from(duplicate);
+            arrive_http(
+                &mut engine,
+                world,
+                &mut released,
+                ticket,
+                (redirect, reply),
+                ctx,
+                &mut out.retired,
+                #[cfg(test)]
+                &mut out.arrivals,
+            )
+        };
+        deliver(false)?;
+        deliver(true)?;
+        #[cfg(test)]
+        if options.seed == Some(Seed::ResultExtraArrival) {
+            deliver(false)?;
+        }
+        if let Some((older_ticket, request)) = older {
+            let reply = packet(ctx.plan, request, true);
+            out.pairs += 1;
+            arrive_http(
+                &mut engine,
+                world,
+                &mut released,
+                *older_ticket,
+                (None, reply),
+                ctx,
+                &mut out.retired,
+                #[cfg(test)]
+                &mut out.arrivals,
+            )?;
+        }
+        Ok(())
+    };
+    if let Err(fault) = ctx.probe(&name, run) {
+        out.fault = Some((name, fault));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arrive_http<E, A>(
+    engine: &mut E,
+    world: &mut World<A>,
+    work: &mut Released<E::Capability>,
+    ticket: u64,
+    (redirect, packet): (Option<u64>, Reply),
+    ctx: &walk::Context<'_>,
+    retired_count: &mut u64,
+    #[cfg(test)] arrivals: &mut u64,
+) -> Result<(), Fault>
+where
+    E: Carries + Provenance,
+    A: crate::Answers + ?Sized,
+{
+    let live = work.pending.contains_key(&ticket);
+    let retired = work.retired.contains_key(&ticket);
+    let request = work
+        .get(redirect.unwrap_or(ticket))
+        .ok_or_else(|| Fault::Gap(format!("ticket {ticket} was not replayed")))?;
+    let capability = request.capability.clone();
+    let before = (!live).then(|| walk::observe(engine, work.key(), ctx)).transpose()?;
+    let before_turns = engine.turns(0).len() as u64;
+    #[cfg(test)]
     {
-        self.app.check(seen, &work.calls, make, world, ctx, options);
+        *arrivals += 1;
+    }
+    let verdict = engine.deliver(&capability, packet);
+    if live && verdict.delivered() {
+        let completed = work
+            .pending
+            .remove(&ticket)
+            .ok_or_else(|| Fault::Gap(format!("ticket {ticket} disappeared")))?;
+        work.retired.insert(ticket, completed);
+    }
+    world.settle(engine, work)?;
+    if let Some(before) = before {
+        *retired_count += 1;
+        let after = walk::observe(engine, work.key(), ctx)?;
+        let effects = engine.turns(before_turns).iter().any(has_effects);
+        if verdict.delivered() || effects || after.key != before.key {
+            let kind = if redirect.is_some() { "duplicate" } else { "retired" };
+            return Err(Fault::Landed(format!(
+                "{kind} reply changed the state for ticket {ticket} ({verdict:?})"
+            )));
+        }
+        if !retired || !retired_verdict(verdict) {
+            return Err(Fault::Gap(format!("ticket {ticket} settled with {verdict:?}")));
+        }
+    } else if !verdict.delivered() {
+        return Err(Fault::Gap(format!("the first delivery of ticket {ticket} was {verdict:?}")));
+    }
+    Ok(())
+}
+
+impl Checks {
+    pub(crate) fn plan_http_jobs(
+        &mut self,
+        state_idx: usize,
+        seen: &walk::Seen,
+        work: &crate::world::ReleasedSummary,
+        out: &mut Vec<HttpOrderingJob>,
+    ) {
         for &ticket in &work.latest {
             let Some(newer) = work.get(ticket) else {
                 continue;
@@ -105,106 +272,85 @@ impl Checks {
                     });
                 }
             }
-            let name =
-                format!("single result for ticket {ticket} after {}", facts::joined(&seen.path));
-            let run = || -> Result<(), Fault> {
-                let mut engine = make()?;
-                #[cfg(test)]
-                {
-                    self.forks += 1;
-                }
-                let mut released = walk::drive(&mut engine, world, &seen.path)??;
-                if seen.path.len() <= options.depth as usize {
-                    let tick = Event::Clock { by_ms: Some(0.) };
-                    if walk::post(&mut engine, tick) == Verdict::Accepted {
-                        self.late += 1;
-                    }
-                    world.settle(&mut engine, &mut released)?;
-                }
-                let mut deliver = |duplicate| {
-                    let reply = packet(ctx.plan, newer, false);
-                    let redirect =
-                        if duplicate && options.seed == Some(Seed::ResultRedirectsDuplicate) {
-                            released.pending.keys().next().copied()
-                        } else {
-                            None
-                        };
-                    self.duplicates += u64::from(duplicate);
-                    self.arrive(&mut engine, world, &mut released, ticket, (redirect, reply), ctx)
-                };
-                deliver(false)?;
-                deliver(true)?;
-                #[cfg(test)]
-                if options.seed == Some(Seed::ResultExtraArrival) {
-                    deliver(false)?;
-                }
-                if let Some(&older) = work.earlier.get(&ticket) {
-                    if let Some(request) = work.get(older) {
-                        let reply = packet(ctx.plan, request, true);
-                        self.pairs += 1;
-                        self.arrive(&mut engine, world, &mut released, older, (None, reply), ctx)?;
-                    }
-                }
-                Ok(())
-            };
-            if let Err(fault) = ctx.probe(&name, run) {
-                fault.record(&name, &mut self.gaps, &mut self.violation);
-            }
+            let older =
+                work.earlier.get(&ticket).and_then(|&o| work.get(o).map(|req| (o, req.clone())));
+            out.push(HttpOrderingJob { state_idx, ticket, newer: newer.clone(), older });
         }
     }
 
-    fn arrive<E>(
-        &mut self,
-        engine: &mut E,
-        world: &mut World,
-        work: &mut Released<E::Capability>,
-        ticket: u64,
-        (redirect, packet): (Option<u64>, Reply),
-        ctx: &walk::Context<'_>,
-    ) -> Result<(), Fault>
-    where
-        E: Carries + Provenance,
-    {
-        let live = work.pending.contains_key(&ticket);
-        let retired = work.retired.contains_key(&ticket);
-        let request = work
-            .get(redirect.unwrap_or(ticket))
-            .ok_or_else(|| Fault::Gap(format!("ticket {ticket} was not replayed")))?;
-        let capability = request.capability.clone();
-        let before = (!live).then(|| walk::observe(engine, work.key(), ctx)).transpose()?;
-        let before_turns = engine.turns(0).len() as u64;
+    pub(crate) fn apply_http(&mut self, out: HttpOrderingOutcome) {
+        self.late += out.late;
+        self.duplicates += out.duplicates;
+        self.pairs += out.pairs;
+        self.retired += out.retired;
+        if let Some((name, fault)) = out.fault {
+            fault.record(&name, &mut self.gaps, &mut self.violation);
+        }
         #[cfg(test)]
         {
-            self.arrivals += 1;
+            self.forks += out.forks;
+            self.arrivals += out.arrivals;
         }
-        let verdict = engine.deliver(&capability, packet);
-        if live && verdict.delivered() {
-            let completed = work
-                .pending
-                .remove(&ticket)
-                .ok_or_else(|| Fault::Gap(format!("ticket {ticket} disappeared")))?;
-            work.retired.insert(ticket, completed);
-        }
-        world.settle(engine, work)?;
-        if let Some(before) = before {
-            self.retired += 1;
-            let after = walk::observe(engine, work.key(), ctx)?;
-            let effects = engine.turns(before_turns).iter().any(has_effects);
-            if verdict.delivered() || effects || after.key != before.key {
-                let kind = if redirect.is_some() { "duplicate" } else { "retired" };
-                return Err(Fault::Landed(format!(
-                    "{kind} reply changed the state for ticket {ticket} ({verdict:?})"
-                )));
+    }
+
+    pub fn check<E, M, A>(
+        &mut self,
+        seen: &walk::Seen,
+        work: &Released<E::Capability>,
+        make: &M,
+        world: &mut World<A>,
+        ctx: &walk::Context<'_>,
+        options: &Options,
+    ) where
+        E: Carries + Provenance,
+        M: Fn() -> Result<E, String>,
+        A: crate::Answers + ?Sized,
+    {
+        self.app.check(seen, &work.calls, make, world, ctx, options);
+        let map_work = |w: &Work<E::Capability>| Work {
+            capability: E::info(&w.capability),
+            target: w.target.clone(),
+            method: w.method.clone(),
+            url: w.url.clone(),
+            headers: w.headers.clone(),
+            body: w.body.clone(),
+            forced: w.forced,
+            cacheable: w.cacheable,
+        };
+        for &ticket in &work.latest {
+            let Some(newer) = work.get(ticket) else {
+                continue;
+            };
+            if seen.path.len() == 1 && self.restart.is_none() && work.pending.contains_key(&ticket)
+            {
+                let root = self
+                    .root
+                    .entry((ticket, newer.target.clone()))
+                    .or_insert_with(|| (seen.observed.url.clone(), newer.url.clone()));
+                if root.0 != seen.observed.url && root.1 != newer.url {
+                    self.restart = Some(Restart {
+                        older: root.0.clone(),
+                        newer: seen.observed.url.clone(),
+                        ticket,
+                        target: newer.target.clone(),
+                    });
+                }
             }
-            if !retired || !retired_verdict(verdict) {
-                return Err(Fault::Gap(format!("ticket {ticket} settled with {verdict:?}")));
-            }
-        } else if !verdict.delivered() {
-            return Err(Fault::Gap(format!(
-                "the first delivery of ticket {ticket} was {verdict:?}"
-            )));
+            let newer_meta = map_work(newer);
+            let older =
+                work.earlier.get(&ticket).and_then(|&o| work.get(o).map(|req| (o, map_work(req))));
+            let out = probe_http_one(
+                seen,
+                ticket,
+                &newer_meta,
+                older.as_ref(),
+                make,
+                world,
+                ctx,
+                options,
+            );
+            self.apply_http(out);
         }
-        Ok(())
     }
 
     pub fn claim(

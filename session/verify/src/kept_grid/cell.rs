@@ -199,7 +199,7 @@ pub(super) fn run(
     index: usize,
     path: &[Input],
     cell: Cell,
-    world: &mut World,
+    world: &mut World<impl crate::Answers + ?Sized>,
 ) -> Result<Report, String> {
     #[cfg(test)]
     let _seed = super::tests::scope(plans, cell);
@@ -261,7 +261,7 @@ pub(super) fn run_server<S: Server>(
     index: usize,
     path: &[Input],
     Cell(point, interruption): Cell,
-    world: &mut World,
+    world: &mut World<impl crate::Answers + ?Sized>,
     server: &mut S,
     refuse: bool,
 ) -> Result<Report, String> {
@@ -515,7 +515,7 @@ fn process<S: Server>(
     index: usize,
     target: &str,
     server: &mut S,
-    world: &mut World,
+    world: &mut World<impl crate::Answers + ?Sized>,
     audit: &mut Audit,
     refuse: bool,
 ) -> Result<(), String> {

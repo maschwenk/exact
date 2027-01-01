@@ -63,17 +63,18 @@ pub fn failure_read(
 /// When a send before that input failed too, the handler can write what is there already, which
 /// is no write of the turn. The comparison then starts before the input that began the series.
 /// A state counts only if the handler was the last action to write it. `world` is driven again.
-pub(crate) fn handler_shown<E, M>(
+pub(crate) fn handler_shown<E, M, A>(
     engine: &E,
     target: Target,
     path: &[Input],
     make: &M,
-    world: &mut World,
+    world: &mut World<A>,
     ctx: &Context<'_>,
 ) -> Result<bool, String>
 where
     E: Carries + Provenance,
     M: Fn() -> Result<E, String>,
+    A: crate::Answers + ?Sized,
 {
     let Target::Mutation(index) = target else { return Ok(false) };
     let index = index as usize;

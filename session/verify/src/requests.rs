@@ -18,6 +18,12 @@ const FAILURES: [FailureKind; 6] = [
     FailureKind::Unsent,
 ];
 
+/// Whether `target` is a kept mutation, whose requests the interruption checks cover.
+fn kept(plan: &exact_plan::Plan, target: &str) -> bool {
+    (plan.kept_mutations.iter())
+        .any(|row| plan.str(plan.mutations[row.mutation.0 as usize].name) == target)
+}
+
 pub(crate) fn refused_after_delivery(turn: &Turn, ticket: Ticket) -> bool {
     turn.verdict != Verdict::Accepted
         && !(matches!(turn.cause, Cause::Deliver(delivered) if delivered == ticket)
@@ -34,19 +40,20 @@ pub(crate) fn refused_unspent(turn: &Turn) -> bool {
 /// A failure that the UI did not read needs a replay from this state. It was delivered after
 /// `path`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn unobserved<E, M>(
+pub(crate) fn unobserved<E, M, A>(
     engine: &mut E,
     released: &Released<E::Capability>,
     make: &M,
     path: &[walk::Input],
     ctx: &walk::Context<'_>,
-    world: &mut World,
+    world: &mut World<A>,
     target: Target,
     seed: Option<Seed>,
 ) -> Result<Option<(Target, u64)>, String>
 where
     E: Carries + Provenance,
     M: Fn() -> Result<E, String>,
+    A: crate::Answers + ?Sized,
 {
     if seed == Some(Seed::RequestSkipsPresentation)
         || crate::failure_view::failure_read(engine.read_engine(), target, ctx.schema)?
@@ -67,42 +74,220 @@ pub struct Checks {
     candidates: Vec<Candidate>,
     seed: Option<Seed>,
     gap: Option<String>,
-    app: crate::call_failures::Checks,
+    pub(crate) app: crate::call_failures::Checks,
     #[cfg(test)]
-    forks: u64,
+    pub(crate) forks: u64,
     #[cfg(test)]
     replayed_inputs: u64,
     #[cfg(test)]
     extra_witness: bool,
 }
 
-impl Checks {
-    pub fn check<E, M>(
-        &mut self,
-        seen: &walk::Seen,
-        released: &Released<E::Capability>,
-        make: &M,
-        world: &mut World,
-        ctx: &walk::Context<'_>,
-        seed: Option<Seed>,
-    ) where
-        E: Carries + Provenance,
-        M: Fn() -> Result<E, String>,
+pub(crate) enum HttpFailureJob {
+    MissingTarget(String),
+    Probe {
+        state_idx: usize,
+        ticket: u64,
+        request: Work<exact_engine_api::CapabilityInfo>,
+        target: Target,
+        kind: FailureKind,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct HttpFailureOutcome {
+    pub outcome: bool,
+    pub candidate: Option<Candidate>,
+    pub gap: Option<String>,
+    #[cfg(test)]
+    pub forks: u64,
+    #[cfg(test)]
+    pub replayed_inputs: u64,
+}
+
+pub(crate) fn run_http_job<E, M, A>(
+    job: &HttpFailureJob,
+    states: &[walk::Seen],
+    make: &M,
+    world: &mut World<A>,
+    ctx: &walk::Context<'_>,
+    seed: Option<Seed>,
+) -> HttpFailureOutcome
+where
+    E: Carries + Provenance,
+    M: Fn() -> Result<E, String>,
+    A: crate::Answers + ?Sized,
+{
+    match job {
+        HttpFailureJob::MissingTarget(msg) => {
+            HttpFailureOutcome { gap: Some(msg.clone()), ..HttpFailureOutcome::default() }
+        }
+        HttpFailureJob::Probe { state_idx, ticket, request, target, kind } => {
+            let seen = &states[*state_idx];
+            probe_http_one(seen, *ticket, request, *target, *kind, make, world, ctx, seed)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_http_one<E, M, A>(
+    seen: &walk::Seen,
+    ticket: u64,
+    request: &Work<exact_engine_api::CapabilityInfo>,
+    target: Target,
+    kind: FailureKind,
+    make: &M,
+    world: &mut World<A>,
+    ctx: &walk::Context<'_>,
+    seed: Option<Seed>,
+) -> HttpFailureOutcome
+where
+    E: Carries + Provenance,
+    M: Fn() -> Result<E, String>,
+    A: crate::Answers + ?Sized,
+{
+    let name = format!("HTTP {kind:?} for ticket {ticket} after {}", facts::joined(&seen.path));
+    let mut delivered = false;
+    #[cfg(test)]
+    let mut forks = 0u64;
+    #[cfg(test)]
+    let mut replayed_inputs = 0u64;
+    let run = || -> Result<Option<(Target, u64)>, String> {
+        let mut fork = make()?;
+        #[cfg(test)]
+        {
+            forks += 1;
+            replayed_inputs += seen.path.len() as u64;
+        }
+        let mut replayed = walk::drive(&mut fork, world, &seen.path)??;
+        let work = replayed.pending.remove(&ticket).ok_or("the HTTP release did not replay")?;
+        if !exact_session_host::same_request(request, &work) {
+            return Err("the replay released a different request".into());
+        }
+        let target = target.at_release(fork.read_engine(), &work.target);
+        let before = fork.turns(0).len() as u64;
+        let verdict = fork.deliver(&work.capability, Failure::Fetch(kind).reply(&work.url));
+        replayed.latest.clear();
+        world.settle(&mut fork, &mut replayed)?;
+        if !verdict.delivered()
+            || fork.turns(before).iter().any(|t| refused_after_delivery(t, ticket))
+        {
+            return Err(format!("failure delivery or a consequent turn was refused ({verdict:?})"));
+        }
+        delivered = true;
+        unobserved(&mut fork, &replayed, make, &seen.path, ctx, world, target, seed)
+    };
+    let mut out = HttpFailureOutcome::default();
+    match ctx.probe(&name, run) {
+        Ok(Some((failed, key))) => {
+            out.candidate = Some(Candidate {
+                target: failed,
+                path: seen.path.clone(),
+                base: seen.observed.key,
+                key,
+                kind: Failure::Fetch(kind),
+                work: request.clone(),
+            });
+        }
+        Err(why) => out.gap = Some(format!("{name}: {why}")),
+        Ok(None) => {}
+    }
+    out.outcome = delivered;
+    #[cfg(test)]
     {
+        out.forks = forks;
+        out.replayed_inputs = replayed_inputs;
+    }
+    out
+}
+
+impl Checks {
+    pub(crate) fn set_seed(&mut self, seed: Option<Seed>) {
         #[cfg(test)]
         {
             self.extra_witness = seed == Some(Seed::RequestExtraWitness);
         }
         self.seed = seed;
-        self.app.check(seen, &released.calls, make, world, ctx, seed);
-        for ticket in &released.latest {
-            let Some(request) = released.pending.get(ticket) else {
+    }
+
+    pub(crate) fn plan_http_jobs(
+        &mut self,
+        state_idx: usize,
+        released: &crate::world::ReleasedSummary,
+        ctx: &walk::Context<'_>,
+        _seed: Option<Seed>,
+        out: &mut Vec<HttpFailureJob>,
+    ) {
+        for &ticket in &released.latest {
+            let Some(request) = released.pending.get(&ticket) else {
                 self.cancelled += 1;
                 continue;
             };
-            if ctx.plan.kept_mutations.iter().any(|r| {
-                ctx.plan.str(ctx.plan.mutations[r.mutation.0 as usize].name) == request.target
-            }) {
+            if kept(ctx.plan, &request.target) {
+                continue;
+            }
+            self.requests += 1;
+            let Some(target) = Target::of(ctx.plan, &request.target) else {
+                out.push(HttpFailureJob::MissingTarget(format!(
+                    "release for {} has no declared failure target",
+                    request.target
+                )));
+                continue;
+            };
+            let failures = FAILURES.into_iter();
+            #[cfg(test)]
+            let failures = failures
+                .chain((_seed == Some(Seed::RequestExtraFailure)).then_some(FailureKind::Network));
+            for kind in failures {
+                out.push(HttpFailureJob::Probe {
+                    state_idx,
+                    ticket,
+                    request: request.clone(),
+                    target,
+                    kind,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn apply_http(&mut self, outcome: HttpFailureOutcome) {
+        if outcome.outcome {
+            self.outcomes += 1;
+        }
+        if let Some(candidate) = outcome.candidate {
+            self.candidates.push(candidate);
+        }
+        if let Some(gap) = outcome.gap {
+            self.gap.get_or_insert(gap);
+        }
+        #[cfg(test)]
+        {
+            self.forks += outcome.forks;
+            self.replayed_inputs += outcome.replayed_inputs;
+        }
+    }
+
+    pub fn check<E, M, A>(
+        &mut self,
+        seen: &walk::Seen,
+        released: &Released<E::Capability>,
+        make: &M,
+        world: &mut World<A>,
+        ctx: &walk::Context<'_>,
+        seed: Option<Seed>,
+    ) where
+        E: Carries + Provenance,
+        M: Fn() -> Result<E, String>,
+        A: crate::Answers + ?Sized,
+    {
+        self.set_seed(seed);
+        self.app.check(seen, &released.calls, make, world, ctx, seed);
+        for &ticket in &released.latest {
+            let Some(request) = released.pending.get(&ticket) else {
+                self.cancelled += 1;
+                continue;
+            };
+            if kept(ctx.plan, &request.target) {
                 continue;
             }
             self.requests += 1;
@@ -112,68 +297,24 @@ impl Checks {
                 });
                 continue;
             };
+            let req_meta = Work {
+                capability: E::info(&request.capability),
+                target: request.target.clone(),
+                method: request.method.clone(),
+                url: request.url.clone(),
+                headers: request.headers.clone(),
+                body: request.body.clone(),
+                forced: request.forced,
+                cacheable: request.cacheable,
+            };
             let failures = FAILURES.into_iter();
             #[cfg(test)]
             let failures = failures
                 .chain((seed == Some(Seed::RequestExtraFailure)).then_some(FailureKind::Network));
             for kind in failures {
-                let name = format!(
-                    "HTTP {kind:?} for ticket {ticket} after {}",
-                    facts::joined(&seen.path)
-                );
-                let run = || -> Result<Option<(Target, u64)>, String> {
-                    let mut fork = make()?;
-                    #[cfg(test)]
-                    {
-                        self.forks += 1;
-                        self.replayed_inputs += seen.path.len() as u64;
-                    }
-                    let mut replayed = walk::drive(&mut fork, world, &seen.path)??;
-                    let work =
-                        replayed.pending.remove(ticket).ok_or("the HTTP release did not replay")?;
-                    if !exact_session_host::same_request(request, &work) {
-                        return Err("the replay released a different request".into());
-                    }
-                    let target = target.at_release(fork.read_engine(), &work.target);
-                    let before = fork.turns(0).len() as u64;
-                    let verdict =
-                        fork.deliver(&work.capability, Failure::Fetch(kind).reply(&work.url));
-                    replayed.latest.clear();
-                    world.settle(&mut fork, &mut replayed)?;
-                    if !verdict.delivered()
-                        || fork.turns(before).iter().any(|t| refused_after_delivery(t, *ticket))
-                    {
-                        return Err(format!(
-                            "failure delivery or a consequent turn was refused ({verdict:?})"
-                        ));
-                    }
-                    self.outcomes += 1;
-                    unobserved(&mut fork, &replayed, make, &seen.path, ctx, world, target, seed)
-                };
-                match ctx.probe(&name, run) {
-                    Ok(Some((failed, key))) => {
-                        let work = Work {
-                            capability: E::info(&request.capability),
-                            target: request.target.clone(),
-                            method: request.method.clone(),
-                            url: request.url.clone(),
-                            headers: request.headers.clone(),
-                            body: request.body.clone(),
-                            forced: request.forced,
-                            cacheable: request.cacheable,
-                        };
-                        self.candidates.push(Candidate {
-                            target: failed,
-                            path: seen.path.clone(),
-                            base: seen.observed.key,
-                            key,
-                            kind: Failure::Fetch(kind),
-                            work,
-                        });
-                    }
-                    Err(why) if self.gap.is_none() => self.gap = Some(format!("{name}: {why}")),
-                    _ => {}
-                }
+                let outcome =
+                    probe_http_one(seen, ticket, &req_meta, target, kind, make, world, ctx, seed);
+                self.apply_http(outcome);
             }
         }
     }

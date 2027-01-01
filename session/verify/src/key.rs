@@ -12,7 +12,8 @@
 use exact_core_engine::CoreEngine;
 use exact_plan::Plan;
 use exact_scene as core;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 
 /// Outstanding requests and calls by ticket: method, URL, target and body. A call has the method
 /// `call` and its source as URL.
@@ -139,7 +140,7 @@ impl Snapshot {
                 surface.reads.entries += 1;
             }
             let (order, presentation) = (entry.order, entry.presentation);
-            *text += &format!("entry {order} {presentation} {shown_url} {}\n", entry.route);
+            let _ = writeln!(text, "entry {order} {presentation} {shown_url} {}", entry.route);
             if shown_url == at && entry.route != 0 {
                 surface.route = Some(entry.route);
             }
@@ -149,6 +150,7 @@ impl Snapshot {
         let order = shown.all_reading_order();
         #[cfg(test)]
         let repeat = order.first().copied().filter(|_| REVISIT);
+        let mut depths: HashMap<u32, usize> = HashMap::with_capacity(order.len());
         let nodes = order.into_iter();
         #[cfg(test)]
         let nodes = nodes.chain(repeat);
@@ -158,11 +160,26 @@ impl Snapshot {
                 surface.reads.nodes += 1;
             }
             let n = shown.item(node).ok_or("a node in reading order has no record")?.node;
-            let mut depth = 0;
-            let mut at = node;
-            while let Some(p) = shown.parent(at) {
-                (depth, at) = (depth + 1, p);
-            }
+            let depth = if let Some(parent) = shown.parent(node) {
+                if let Some(&pd) = depths.get(&parent) {
+                    pd + 1
+                } else {
+                    let mut d = 1;
+                    let mut at = parent;
+                    while let Some(p) = shown.parent(at) {
+                        if let Some(&pd) = depths.get(&p) {
+                            d += pd + 1;
+                            break;
+                        }
+                        d += 1;
+                        at = p;
+                    }
+                    d
+                }
+            } else {
+                0
+            };
+            depths.insert(node, depth);
             let is_image = images.is_some_and(|set| set.contains(&node));
             let default_image_role = is_image
                 && shown.row::<Authored>(node).and_then(|(r, _)| Role::of(r.role)).is_none();
@@ -178,8 +195,9 @@ impl Snapshot {
             let label = shown.row::<Label>(node).map(|(_, l)| l.as_str());
             let shows = shown.row::<Text>(node).map(|(_, t)| t.as_str());
             let inert = shown.inert(node);
-            *text += &format!(
-                "node {depth} {} {} {role} {label:?} {shows:?} {inert}\n",
+            let _ = writeln!(
+                text,
+                "node {depth} {} {} {role} {label:?} {shows:?} {inert}",
                 n.kind, n.flags
             );
             if is_image {
@@ -189,7 +207,7 @@ impl Snapshot {
                 }
                 // Its role and label above give the name or decorative mark.
                 let (x, y, w, h) = (n.x, n.y, n.width, n.height);
-                *text += &format!("image box {x} {y} {w} {h}\n");
+                let _ = writeln!(text, "image box {x} {y} {w} {h}");
             }
             if n.flags & (flag::PRESSABLE | flag::EDITABLE) == 0 || inert {
                 continue;
@@ -213,14 +231,15 @@ pub(crate) fn digest(bytes: &[u8]) -> u64 {
 
 pub fn observe(
     url: String,
-    shown: Result<Snapshot, String>,
+    shown: Result<&Snapshot, &String>,
     writes: impl Iterator<Item = (String, String)>,
     work: Work,
     provider: Option<&[u8]>,
     router: &str,
     scrollable: Vec<u32>,
 ) -> Result<Observed, String> {
-    let mut text = format!("url {url}\n");
+    let mut text = String::with_capacity(4096);
+    let _ = writeln!(text, "url {url}");
     let append_state = |text: &mut String| {
         // The router's value names visits by id, which the key does not depend on: the entries
         // above stand for it.
@@ -228,7 +247,7 @@ pub fn observe(
         state.extend(writes);
         state.remove(router);
         for (slot, value) in &state {
-            *text += &format!("write {slot} = {value}\n");
+            let _ = writeln!(text, "write {slot} = {value}");
         }
         // No app can show that a call without an answer failed. Such calls run in parallel, so
         // counting them would make each repeated press a new state.
@@ -238,10 +257,10 @@ pub fn observe(
         let mut work: Vec<_> = work.into_values().filter(|w| !silent(w)).collect();
         work.sort();
         for (method, url, target, body) in work {
-            *text += &format!("work {method} {url} for {target} {body:?}\n");
+            let _ = writeln!(text, "work {method} {url} for {target} {body:?}");
         }
         if let Some(provider) = provider {
-            *text += &format!("provider {provider:?}\n");
+            let _ = writeln!(text, "provider {provider:?}");
         }
     };
     let (surface, unread) = match shown {
@@ -252,7 +271,7 @@ pub fn observe(
         Err(why) => {
             text += "unread true\n";
             append_state(&mut text);
-            (Surface { scrolls: scrollable, ..Default::default() }, Some(why))
+            (Surface { scrolls: scrollable, ..Default::default() }, Some(why.clone()))
         }
     };
     let Surface { route, controls, presses, scrolls, .. } = surface;

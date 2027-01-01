@@ -15,8 +15,8 @@ use exact_engine_api::{CallFailure, CallFailureKind, Kind, Reply, Ticket, Work};
 use exact_engine_carrier::{Answered, Asked, Heard};
 use exact_js_ibex::actor::http::FetchReply;
 use exact_js_ibex::actor::{ActorOperation, ActorRead, ActorTicket};
-use exact_js_ibex::carrier::HostlessCarrier;
-use exact_js_ibex::{upload as js_upload, JsHttpTransport, TestClock};
+use exact_js_ibex::carrier::{HostlessCarrier, TranscriptCache};
+use exact_js_ibex::{upload as js_upload, JsHttpTransport, TestClock, VerifiedModuleCache};
 use exact_service_http::{upload, CarrierError, HttpRequest, HttpResponse, HttpTransport};
 use loops::{Ask, Loops, Next, Pause, Streams, Waiting};
 use sockets::Sockets;
@@ -144,7 +144,8 @@ pub(crate) struct Script {
 }
 
 impl Script {
-    pub fn start(
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_cache(
         plan: Vec<u8>,
         bytecode: Vec<u8>,
         local: Option<Local>,
@@ -152,6 +153,8 @@ impl Script {
         clock: Option<TestClock>,
         direct: Vec<exact_library_session::Library>,
         streams: Streams,
+        transcripts: Option<Arc<TranscriptCache>>,
+        verified_modules: Option<Arc<VerifiedModuleCache>>,
     ) -> Result<Self, String> {
         let (commands, received) = channel::<Command>();
         let (step, steps) = channel();
@@ -176,6 +179,12 @@ impl Script {
                 Ok(carrier) => carrier,
                 Err(why) => return drop(opened.send(Err(why))),
             };
+            if let Some(cache) = transcripts {
+                carrier = carrier.with_transcript_cache(cache);
+            }
+            if let Some(cache) = verified_modules {
+                carrier = carrier.with_verified_module_cache(cache);
+            }
             if !direct.is_empty() {
                 carrier = match carrier.with_direct_libraries(direct) {
                     Ok(carrier) => carrier,

@@ -312,7 +312,7 @@ impl Window {
         let records = super::tests::release(self, records);
         records
     }
-    pub fn pump(&mut self, world: &mut World) -> Result<(), String> {
+    pub fn pump(&mut self, world: &mut World<impl crate::Answers + ?Sized>) -> Result<(), String> {
         // Only ends a hang: a busy machine must not turn a verdict into `unknown`.
         let until = std::time::Instant::now() + Duration::from_secs(30);
         loop {
@@ -339,7 +339,11 @@ impl Window {
                 .map_err(|_| "the kept store did not wake the window")?;
         }
     }
-    pub fn replay(&mut self, path: &[Input], world: &mut World) -> Result<(), String> {
+    pub fn replay(
+        &mut self,
+        path: &[Input],
+        world: &mut World<impl crate::Answers + ?Sized>,
+    ) -> Result<(), String> {
         world.reset();
         for input in path {
             if !self.input(input)? {
@@ -349,7 +353,11 @@ impl Window {
         }
         Ok(())
     }
-    pub fn replay_present(&mut self, path: &[Input], world: &mut World) -> Result<(), String> {
+    pub fn replay_present(
+        &mut self,
+        path: &[Input],
+        world: &mut World<impl crate::Answers + ?Sized>,
+    ) -> Result<(), String> {
         world.reset();
         for input in path {
             if !self.input(input)? {

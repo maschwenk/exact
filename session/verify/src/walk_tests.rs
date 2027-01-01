@@ -237,3 +237,180 @@ component Child:
         assert_eq!(verdicts, expected, "{:?}", receipt.properties());
     }
 }
+
+/// A multi-worker parallel walk produces the exact same states, paths, keys, counts and
+/// arrivals as a serial walk under both `Merge::Key` and `Merge::ExactState`.
+#[test]
+fn parallel_walk_matches_serial_walk() {
+    let dir = replay::Dir(replay::fresh().unwrap());
+    let app = dir.0.join("app.contract");
+    std::fs::write(
+        &app,
+        r#"component Counter:
+  state count = 0
+  state note = "start"
+  action inc:
+    count = count + 1
+  action dec:
+    count = count - 1
+  action mark:
+    note = `at-${count}`
+  view:
+    column:
+      text `${count}:${note}`
+      button "Inc" testId="inc" press=inc
+      button "Dec" testId="dec" press=dec
+      button "Mark" testId="mark" press=mark
+"#,
+    )
+    .unwrap();
+    let compiled = Compiled::new(&app).unwrap();
+    let plan = compiled.plan();
+    let projection = urls::Projection::new(plan).unwrap();
+    let journal = Journal::default();
+    let context = Context::new("", &journal, &projection, plan);
+    for merge in [Merge::Key, Merge::ExactState] {
+        let options = Options { depth: 3, budget: 32, merge, ..Options::default() };
+        let reuse = exact_core_engine::ForkReuse::new();
+        let make_serial =
+            || CoreEngine::compiled_for_verification_with_reuse(&compiled, crate::SESSION, &reuse);
+        let serial =
+            walk(&make_serial, &mut World::new(None), &["/".into()], &context, &options).unwrap();
+        let compiled_ref = &compiled;
+        let make_worker = || {
+            let reuse = exact_core_engine::ForkReuse::new();
+            move || {
+                CoreEngine::compiled_for_verification_with_reuse(
+                    compiled_ref,
+                    crate::SESSION,
+                    &reuse,
+                )
+            }
+        };
+        let mut worlds: Vec<World<dyn crate::Answers + Send>> =
+            (0..8).map(|_| World::new_send(None)).collect();
+        let parallel =
+            walk_parallel(&make_worker, &mut worlds, &["/".into()], &context, &options).unwrap();
+
+        assert_eq!(parallel.walked.states, serial.walked.states, "{merge:?}");
+        assert_eq!(parallel.walked.deepest, serial.walked.deepest, "{merge:?}");
+        assert_eq!(parallel.walked.events, serial.walked.events, "{merge:?}");
+        assert_eq!(parallel.walked.cut, serial.walked.cut, "{merge:?}");
+        assert_eq!(parallel.refused, serial.refused, "{merge:?}");
+        assert_eq!(parallel.declined, serial.declined, "{merge:?}");
+        assert_eq!(parallel.panicked, serial.panicked, "{merge:?}");
+        let s_states: Vec<_> =
+            serial.states.iter().map(|s| (&s.path, s.observed.key, &s.writes)).collect();
+        let p_states: Vec<_> =
+            parallel.states.iter().map(|s| (&s.path, s.observed.key, &s.writes)).collect();
+        assert_eq!(p_states, s_states, "{merge:?}");
+    }
+}
+
+/// When multiple items fail on different worker threads, `par_map` deterministically reports
+/// the lowest-index error regardless of which thread failed first.
+#[test]
+fn par_map_returns_lowest_index_error_deterministically() {
+    let items: Vec<usize> = (0..16).collect();
+    for _ in 0..10 {
+        let mut worlds: Vec<World<dyn crate::Answers + Send>> =
+            (0..8).map(|_| World::new_send(None)).collect();
+        let err = par_map(&mut worlds, &items, &|| (), |&idx, _w, _| {
+            if idx == 2 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                return Err("err-2".to_owned());
+            }
+            if idx == 5 {
+                return Err("err-5".to_owned());
+            }
+            Ok(idx)
+        })
+        .unwrap_err();
+        assert_eq!(err, "err-2");
+    }
+}
+
+/// Parallel verification sharing one `SharedKept` ask-once store never mixes two different
+/// replies from a nondeterministic app function within a single walk run.
+#[test]
+fn parallel_walk_asks_nondeterministic_source_once_across_16_threads() {
+    let dir = replay::Dir(replay::fresh().unwrap());
+    let app = dir.0.join("app.contract");
+    std::fs::write(
+        &app,
+        r#"type Pick = {
+  tag: string,
+}
+
+component App:
+  state step = 0
+  state on = false
+  mutation res as shape Pick
+  derive label = match res { case some(v) => v.tag, case none => "idle" }
+  action ask:
+    send res = pick()
+  action next:
+    step = step + 1
+  action flip:
+    on = !on
+  view:
+    column:
+      text `${label}:${step}:${on}`
+      button "Ask" testId="ask" press=ask
+      button "Next" testId="next" press=next
+      button "Flip" testId="flip" press=flip
+"#,
+    )
+    .unwrap();
+    let compiled = Compiled::new(&app).unwrap();
+    let plan = compiled.plan();
+    let projection = urls::Projection::new(plan).unwrap();
+    let journal = Journal::default();
+    let context = Context::new("", &journal, &projection, plan);
+    let options = Options { depth: 3, budget: 16, merge: Merge::Key, ..Options::default() };
+
+    for run in 0..60usize {
+        let shared = std::sync::Arc::new(crate::world::SharedKept::default());
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut worlds: Vec<World<dyn crate::Answers + Send>> = (0..16)
+            .map(|wi| {
+                let counter = counter.clone();
+                let answer = move |_source: &str, _args: &[u8]| {
+                    let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let tag = if (run + wi + n).is_multiple_of(2) { "alpha" } else { "beta" };
+                    exact_engine_api::Reply::Called(Ok(exact_plan::Value::record(vec![
+                        exact_plan::Value::str(tag),
+                    ])
+                    .to_bytes()))
+                };
+                World::with_shared_kept(Some(Box::new(answer)), shared.clone())
+            })
+            .collect();
+        let compiled_ref = &compiled;
+        let make_worker = || {
+            let reuse = exact_core_engine::ForkReuse::new();
+            move || {
+                CoreEngine::compiled_for_verification_with_reuse(
+                    compiled_ref,
+                    crate::SESSION,
+                    &reuse,
+                )
+            }
+        };
+        let walked =
+            walk_parallel(&make_worker, &mut worlds, &["/".into()], &context, &options).unwrap();
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1, "run {run}");
+        let mut seen_tags = BTreeSet::new();
+        for s in &walked.states {
+            for v in s.writes.values() {
+                if v.contains("alpha") {
+                    seen_tags.insert("alpha");
+                }
+                if v.contains("beta") {
+                    seen_tags.insert("beta");
+                }
+            }
+        }
+        assert!(seen_tags.len() <= 1, "run {run} mixed tags: {seen_tags:?}");
+    }
+}

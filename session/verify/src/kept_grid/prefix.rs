@@ -55,7 +55,7 @@ impl Prefix {
         app: TestApp<'_>,
         plans: &Plans,
         ctx: &Context<'_>,
-        world: &mut World,
+        world: &mut World<impl crate::Answers + ?Sized>,
         name: &str,
     ) -> Result<(Self, Vec<Input>), String> {
         let plan = ctx.plan;
@@ -168,7 +168,7 @@ impl Prefix {
     pub fn replay(
         &self,
         window: &mut Window,
-        world: &mut World,
+        world: &mut World<impl crate::Answers + ?Sized>,
     ) -> Result<(Arc<Settings>, Vec<Read>), String> {
         world.reset();
         let settings = Arc::new(Settings::default());
@@ -232,9 +232,10 @@ impl Prefix {
 
         let core = &window.core;
         let writes = core.turns(0).into_iter().flat_map(|t| t.writes).map(|w| (w.slot, w.value));
+        let shown = crate::key::Schema::of(core.plan()).read(core);
         let observed = crate::key::observe(
             core.url(),
-            crate::key::Schema::of(core.plan()).read(core),
+            shown.as_ref(),
             writes,
             window.work.key(),
             None,
@@ -250,7 +251,7 @@ impl Prefix {
     pub fn reopen(
         &self,
         window: &mut Window,
-        world: &mut World,
+        world: &mut World<impl crate::Answers + ?Sized>,
         settings: Arc<Settings>,
     ) -> Result<(), String> {
         window.core.set_root_settings(settings);

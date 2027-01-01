@@ -1,6 +1,6 @@
 //! The URL portion of the walk's state key (LLP 1172 P10).
 use crate::{key, replay, walk, Seed};
-use exact_core_route::Routes;
+use exact_core_route::SharedRoutes;
 use exact_plan::{Plan, SlotsId, Value};
 use exact_plan_observe as persist;
 use exact_route::{Entry, Router};
@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 pub struct Projection<'a> {
     plan: &'a Plan,
-    routing: Option<(SlotsId, Routes)>,
+    routing: Option<(SlotsId, SharedRoutes)>,
 }
 
 #[derive(Debug)]
@@ -35,9 +35,19 @@ struct Location<'a> {
     query: Vec<(&'a str, String)>,
 }
 
+pub(crate) struct LiveInfo {
+    pub draws: bool,
+    pub router: Result<Option<Router>, String>,
+    pub kept: Result<Arc<Settings>, String>,
+}
+
 impl<'a> Projection<'a> {
+    pub(crate) fn live_info<E: Provenance>(&self, engine: &E, draws: bool) -> LiveInfo {
+        LiveInfo { draws, router: self.router(engine), kept: self.kept(engine) }
+    }
+
     pub fn new(plan: &'a Plan) -> Result<Self, String> {
-        let read = |slot| Routes::new(plan).map(|routes| (slot, routes));
+        let read = |slot| SharedRoutes::new(plan).map(|routes| (slot, routes));
         let routing = plan.router.map(read).transpose();
         let routing = routing.map_err(|e| format!("cannot read the plan router: {e}"))?;
         Ok(Self { plan, routing })
@@ -182,13 +192,22 @@ struct Assertion {
     value: String,
 }
 
-struct Difference {
+pub(crate) struct Difference {
     path: Vec<walk::Input>,
     key: u64,
     assertion: Option<Assertion>,
     detail: String,
     /// A guard sent the cold open to the page that it names.
     redirected: bool,
+}
+
+pub(crate) struct UrlOutcome {
+    pub url: String,
+    pub reopened: Result<Option<Difference>, String>,
+    #[cfg(test)]
+    pub opens: u64,
+    #[cfg(test)]
+    pub projections: u64,
 }
 
 #[derive(Default)]
@@ -203,100 +222,123 @@ pub struct Checks {
     projections: u64,
 }
 
-impl Checks {
-    pub fn check<E, M>(
-        &mut self,
-        engine: &E,
-        seen: &walk::Seen,
-        make: &M,
-        world: &mut crate::world::World,
-        context: &walk::Context<'_>,
-        seed: Option<Seed>,
-    ) where
-        E: Carries + Provenance,
-        M: Fn() -> Result<E, String>,
-    {
-        let projection = context.urls;
-        let url = &seen.observed.url;
-        let cold_path = [walk::Input::Open(url.clone())];
-        let mut check = |kept: Option<Arc<Settings>>| -> Result<Option<Difference>, String> {
-            let fork = format!("URL cold open {url}{}", kept.as_ref().map_or("", |_| " again"));
-            if let Some(why) = context.journal.panicked(&fork) {
-                return Err(format!("cold open panicked: {why}"));
-            }
-            let mut open = || -> Result<E, String> {
-                #[cfg(test)]
-                {
-                    self.opens += 1;
-                }
-                let mut cold = make()?;
-                if let Some(kept) = &kept {
-                    cold.keep_settings(kept.clone());
-                }
-                drop(walk::drive(&mut cold, world, &cold_path)??);
-                Ok(cold)
-            };
-            context.journal.fork(&fork);
-            let opened = catch_unwind(AssertUnwindSafe(|| {
-                #[cfg(test)]
-                if seed == Some(Seed::UrlExtraOpen) {
-                    open()?;
-                }
-                open()
-            }));
-            context.journal.done();
-            let cold = opened.map_err(|_| "cold open panicked")??;
-            let draws = |e: &E| context.schema.read(e.read_engine()).map(|shown| shown.draws());
-            if draws(&cold) == Ok(false) && draws(engine) == Ok(true) {
-                return Err("a cold open draws nothing".into());
-            }
-            let (live_router, cold_router) = (projection.router(engine), projection.router(&cold));
+pub(crate) fn check_live<E, M, A>(
+    live: &LiveInfo,
+    seen: &walk::Seen,
+    make: &M,
+    world: &mut crate::world::World<A>,
+    context: &walk::Context<'_>,
+    seed: Option<Seed>,
+) -> UrlOutcome
+where
+    E: Carries + Provenance,
+    M: Fn() -> Result<E, String>,
+    A: crate::Answers + ?Sized,
+{
+    let projection = context.urls;
+    let url = &seen.observed.url;
+    let cold_path = [walk::Input::Open(url.clone())];
+    #[cfg(test)]
+    let mut opens = 0u64;
+    #[cfg(test)]
+    let mut projections = 0u64;
+    let mut check = |kept: Option<Arc<Settings>>| -> Result<Option<Difference>, String> {
+        let fork = format!("URL cold open {url}{}", kept.as_ref().map_or("", |_| " again"));
+        if let Some(why) = context.journal.panicked(&fork) {
+            return Err(format!("cold open panicked: {why}"));
+        }
+        let mut open = || -> Result<E, String> {
             #[cfg(test)]
-            if projection.routing.is_some() {
-                self.projections += 2;
-            }
-            let (live_router, cold_router) = (live_router?, cold_router?);
-            let cold_url = cold.url();
-            let (Some(live_router), Some(cold_router)) = (live_router, cold_router) else {
-                if url == &cold_url {
-                    return Ok(None);
-                }
-                return Err(format!("undelared route reopened at {cold_url}"));
-            };
-            let live = projection.location(url, &live_router)?;
-            let cold = projection.location(&cold_url, &cold_router)?;
-            let live_key = live.key();
-            let cold_key = cold.key();
-            if seed == Some(Seed::UrlUsesLive)
-                || key::digest(live_key.as_bytes()) == key::digest(cold_key.as_bytes())
             {
+                opens += 1;
+            }
+            let mut cold = make()?;
+            if let Some(kept) = &kept {
+                cold.keep_settings(kept.clone());
+            }
+            drop(walk::drive(&mut cold, world, &cold_path)??);
+            Ok(cold)
+        };
+        context.journal.fork(&fork);
+        let opened = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if seed == Some(Seed::UrlExtraOpen) {
+                open()?;
+            }
+            open()
+        }));
+        context.journal.done();
+        let cold = opened.map_err(|_| "cold open panicked")??;
+        let draws = |e: &E| context.schema.read(e.read_engine()).map(|shown| shown.draws());
+        if draws(&cold) == Ok(false) && live.draws {
+            return Err("a cold open draws nothing".into());
+        }
+        let (live_router, cold_router) = (live.router.clone(), projection.router(&cold));
+        #[cfg(test)]
+        if projection.routing.is_some() {
+            projections += 2;
+        }
+        let (live_router, cold_router) = (live_router?, cold_router?);
+        let cold_url = cold.url();
+        let (Some(live_router), Some(cold_router)) = (live_router, cold_router) else {
+            if url == &cold_url {
                 return Ok(None);
             }
-            let slot = projection.plan.router.ok_or("the plan has no router slot")?;
-            let slot = projection.plan.str(projection.plan.slot(slot).name);
-            Ok(Some(Difference {
-                path: seen.path.clone(),
-                key: seen.observed.key,
-                assertion: live.assertion(&cold, slot),
-                detail: format!(
-                    "opening {url} cold changes the URL state from {live_key} to {cold_key}"
-                ),
-                redirected: projection.redirects(&live_router, url, &cold),
-            }))
+            return Err(format!("undelared route reopened at {cold_url}"));
         };
-        // A guard, or a page that needs kept state, is judged as the app's next launch shows it.
-        let reopened = match check(None) {
-            Ok(Some(Difference { redirected: true, .. })) | Err(_) => {
-                projection.kept(engine).and_then(|kept| check(Some(kept)))
-            }
-            settled => settled,
-        };
-        match reopened {
+        let live_loc = projection.location(url, &live_router)?;
+        let cold_loc = projection.location(&cold_url, &cold_router)?;
+        let live_key = live_loc.key();
+        let cold_key = cold_loc.key();
+        if seed == Some(Seed::UrlUsesLive)
+            || key::digest(live_key.as_bytes()) == key::digest(cold_key.as_bytes())
+        {
+            return Ok(None);
+        }
+        let slot = projection.plan.router.ok_or("the plan has no router slot")?;
+        let slot = projection.plan.str(projection.plan.slot(slot).name);
+        Ok(Some(Difference {
+            path: seen.path.clone(),
+            key: seen.observed.key,
+            assertion: live_loc.assertion(&cold_loc, slot),
+            detail: format!(
+                "opening {url} cold changes the URL state from {live_key} to {cold_key}"
+            ),
+            redirected: projection.redirects(&live_router, url, &cold_loc),
+        }))
+    };
+    // A guard, or a page that needs kept state, is judged as the app's next launch shows it.
+    let reopened = match check(None) {
+        Ok(Some(Difference { redirected: true, .. })) | Err(_) => {
+            live.kept.clone().and_then(|kept| check(Some(kept)))
+        }
+        settled => settled,
+    };
+    UrlOutcome {
+        url: url.clone(),
+        reopened,
+        #[cfg(test)]
+        opens,
+        #[cfg(test)]
+        projections,
+    }
+}
+
+impl Checks {
+    pub(crate) fn apply(&mut self, outcome: UrlOutcome) {
+        #[cfg(test)]
+        {
+            self.opens += outcome.opens;
+            self.projections += outcome.projections;
+        }
+        match outcome.reopened {
             Ok(Some(difference)) if difference.redirected => {
-                self.redirected.insert(url.clone());
+                self.redirected.insert(outcome.url);
             }
             Ok(Some(difference)) if self.first.is_none() => self.first = Some(difference),
-            Err(why) if self.gap.is_none() => self.gap = Some(format!("at {url}: {why}")),
+            Err(why) if self.gap.is_none() => {
+                self.gap = Some(format!("at {}: {why}", outcome.url));
+            }
             _ => {}
         }
     }

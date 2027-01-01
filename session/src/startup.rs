@@ -243,10 +243,22 @@ fn process(
     if !mode.is_authored() {
         map.admit_hostless_calls()?;
     }
-    let read = || SourceSites::read(&plan, &map);
-    let sites =
-        (build.sites.as_ref()).map_or_else(read, |shared| shared.get_or_init(read).clone())?;
-    let compiled = Compiled::with_sites(plan, sites, app.clone());
+    let compiled = match &build.compiled {
+        Some(cell) => cell
+            .get_or_init(|| {
+                let read = || SourceSites::read(&plan, &map);
+                let sites = (build.sites.as_ref())
+                    .map_or_else(read, |shared| shared.get_or_init(read).clone())?;
+                Ok(Arc::new(Compiled::with_sites(plan, sites, app.clone())))
+            })
+            .clone()?,
+        None => {
+            let read = || SourceSites::read(&plan, &map);
+            let sites = (build.sites.as_ref())
+                .map_or_else(read, |shared| shared.get_or_init(read).clone())?;
+            Arc::new(Compiled::with_sites(plan, sites, app.clone()))
+        }
+    };
     let session = identity(&app);
     let mut engine = match build.host {
         Some(build) => build(&compiled.plan().encode(), session),
@@ -363,6 +375,11 @@ impl<'a> SuitePlan<'a> {
                 bundle: build,
                 cache: Some(Default::default()),
                 sites: Some(Default::default()),
+                compiled: Some(Default::default()),
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                transcripts: Some(Default::default()),
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                verified_modules: Some(Default::default()),
             },
         }
     }
@@ -380,6 +397,18 @@ impl<'a> SuitePlan<'a> {
 
     pub fn module_worker(&self, app: &Path) -> Result<Option<carried::ModuleWorker>, String> {
         self.worker(app, None)
+    }
+
+    /// Whether the worker of [`Self::module_worker`] runs a compiled library. Its openings share
+    /// the globals of one loaded image, so a deterministic walk asks it from one thread.
+    pub fn answers_compiled(&self) -> bool {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        return matches!(
+            self.build.cache.as_ref().and_then(|cache| cache.get()),
+            Some(Ok(carried::Module::Compiled { .. }))
+        );
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        false
     }
 
     /// As [`Self::module_worker`], with `native` answering the package calls from app.ts. The
@@ -431,6 +460,9 @@ impl<'a> SuitePlan<'a> {
                 bundle: build,
                 cache: shared.then(Default::default),
                 sites: shared.then(Default::default),
+                compiled: shared.then(Default::default),
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                verified_modules: shared.then(Default::default),
                 ..Default::default()
             },
         }
@@ -446,6 +478,11 @@ pub(super) struct SuiteBuild {
     pub bundle: Option<crate::cli::AppBuilder>,
     pub cache: Option<Arc<std::sync::OnceLock<Result<carried::Module, String>>>>,
     sites: Option<Arc<std::sync::OnceLock<Result<SourceSites, String>>>>,
+    compiled: Option<Arc<std::sync::OnceLock<Result<Arc<Compiled>, String>>>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub transcripts: Option<Arc<exact_js_ibex::carrier::TranscriptCache>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub verified_modules: Option<Arc<exact_js_ibex::VerifiedModuleCache>>,
 }
 
 type Chosen<'a> = (

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{child::Journal, urls, walk, Options};
+use crate::{child::Journal, urls, walk, world::Released, Options};
 use exact_core_engine::{Compiled, CoreEngine};
 
 const APP: &str = r#"type Order = { id: string }
@@ -639,6 +639,38 @@ fn cells_consume_the_walk_budget() {
     assert_eq!(claim.verdict(), "unknown");
     assert!(serde_json::to_string(claim).unwrap().contains("budget"));
     assert!(claim.detail().starts_with("5 interruption cells"), "{}", claim.detail());
+}
+
+/// The cells spend the walk's budget in the order of the walk on any number of threads, and no
+/// ordinary failure reaches a kept mutation.
+#[test]
+fn a_parallel_walk_runs_the_grid_of_a_serial_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.contract");
+    std::fs::write(&path, APP).unwrap();
+    let compiled = Compiled::new(&path).unwrap();
+    let plan = compiled.plan();
+    let projection = urls::Projection::new(plan).unwrap();
+    let journal = Journal::default();
+    let ctx = Context::new("", &journal, &projection, plan);
+    let make =
+        || CoreEngine::compiled_for_verification(&compiled, crate::SESSION).map(engine::prepare);
+    for budget in [400, 12] {
+        let options = Options { depth: 2, budget, ..Options::default() };
+        let roots = ["/".into()];
+        let serial = walk::walk(&make, &mut World::new(None), &roots, &ctx, &options).unwrap();
+        let mut worlds: Vec<_> = (0..4).map(|_| World::new_send(None)).collect();
+        let parallel = walk::walk_parallel(&|| &make, &mut worlds, &roots, &ctx, &options).unwrap();
+        let read = |mut walk: walk::Walk| {
+            walk.walked.elapsed_ms = 0;
+            let claims = walk.kept.claims(plan, &walk.walked);
+            let claims = serde_json::to_string(&claims).unwrap();
+            (claims, walk.kept.cells(), walk.kept.spent, walk.walked, walk.requests.forks)
+        };
+        let (serial, parallel) = (read(serial), read(parallel));
+        assert!(serial.1 > 0 && serial.4 == 0, "{serial:?}");
+        assert_eq!(parallel, serial, "budget {budget}");
+    }
 }
 
 #[test]

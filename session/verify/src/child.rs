@@ -64,6 +64,11 @@ impl Journal {
         }
     }
 
+    /// Whether this process is writing forks to a child-recovery journal.
+    pub fn is_active(&self) -> bool {
+        self.file.is_some()
+    }
+
     /// The message of a fork that ended an earlier child.
     pub fn panicked(&self, path: &str) -> Option<&String> {
         self.panicked.get(path)

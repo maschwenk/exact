@@ -1,7 +1,7 @@
 //! Admission of a failure witness through the authored test driver.
 use crate::api::{Counterexample, Replayed};
 use crate::{facts, replay, walk};
-use exact_engine_api::{Call, CapabilityInfo, Work};
+use exact_engine_api::{CapabilityInfo, Work};
 use exact_session::api::{Answer, Op, Range};
 use exact_session::test_driver::{self, messages, Failure, TestApp};
 
@@ -15,19 +15,6 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    pub fn call<C>(call: &Call<C>, capability: CapabilityInfo) -> Work<CapabilityInfo> {
-        Work {
-            capability,
-            target: call.target.clone(),
-            method: "call".into(),
-            url: call.source.clone(),
-            headers: vec![],
-            body: call.args.clone(),
-            forced: false,
-            cacheable: false,
-        }
-    }
-
     pub fn detail(&self) -> String {
         let kind = match self.kind {
             Failure::Fetch(kind) => format!("{kind:?}"),
