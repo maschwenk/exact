@@ -305,11 +305,20 @@ pub struct DoorSnapshot {
 
 impl DoorSnapshot {
     pub fn canonical_state_key(&self) -> Vec<u8> {
-        let bytes = serde_json::to_vec(self).expect("DoorSnapshot serialization is infallible");
-        let mut hasher = Sha256::new();
-        hasher.update(b"exact-door-snapshot-v1\0");
-        hasher.update(&bytes);
-        hasher.finalize().to_vec()
+        struct HashWriter(Sha256);
+        impl std::io::Write for HashWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = HashWriter(Sha256::new());
+        writer.0.update(b"exact-door-snapshot-v1\0");
+        serde_json::to_writer(&mut writer, self).expect("DoorSnapshot serialization is infallible");
+        writer.0.finalize().to_vec()
     }
 }
 

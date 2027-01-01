@@ -304,6 +304,8 @@ impl<const DATA: bool, const SELECT: u32> Admitted<DATA, SELECT> {
             host_facts,
             None,
             Some(&mut seed),
+            #[cfg(not(exact_core_no_std))]
+            None,
         )?;
         Ok((session, seed.boot_inits, seed.report))
     }

@@ -274,6 +274,28 @@ pub struct Routes {
     /// a binding calls and once for the projection, and matches every visit each time.
     last: RefCell<Option<Read>>,
 }
+
+/// Thread-safe, immutable handle to parsed route tables for parallel router decoding.
+#[derive(Clone)]
+pub struct SharedRoutes(Arc<RouteTables>);
+
+impl SharedRoutes {
+    pub fn new(plan: &Plan) -> Result<Self, String> {
+        Ok(Self(Routes::new(plan)?.tables))
+    }
+
+    pub fn router(&self, value: &Value) -> Option<Router> {
+        Routes {
+            tables: Arc::clone(&self.0),
+            chosen: None,
+            refused: None,
+            rooted: false,
+            location_valid: Cell::new(false),
+            last: RefCell::new(None),
+        }
+        .read(value)
+    }
+}
 /// The selected tab's stack, and how many visits the tabs before it hold.
 pub struct Selected<'a> {
     before: usize,

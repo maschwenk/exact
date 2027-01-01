@@ -446,9 +446,9 @@ pub struct ModuleDoor {
     next_request_id: u64,
     next_busy_token: u64,
     next_durable_op_id: u64,
-    schemas: BTreeMap<String, ModuleSchema>,
-    schema_indices: BTreeMap<String, SchemaIndex>,
-    support_table: HostSupportTable,
+    schemas: Arc<BTreeMap<String, ModuleSchema>>,
+    schema_indices: Arc<BTreeMap<String, SchemaIndex>>,
+    support_table: Arc<HostSupportTable>,
     bindings: BTreeMap<String, PackageSessionBinding>,
     grants: SessionGrants,
     pub leases: LeaseManager,
@@ -468,22 +468,24 @@ pub struct ModuleDoor {
     pub(crate) seed_allow_double_widen_support: bool,
 }
 
-impl ModuleDoor {
-    pub fn new(
-        session_id: u64,
-        generation: u64,
-        target: Target,
-        schemas: Vec<ModuleSchema>,
-        grants: SessionGrants,
-        active_prewarm: bool,
-    ) -> Result<Self, String> {
+/// Precomputed immutable schema indices and host support table shared explicitly across
+/// doors built from the same module schema set (P12: zero process-wide mutable state).
+#[derive(Clone)]
+pub struct PreparedSchemas {
+    schemas: Arc<BTreeMap<String, ModuleSchema>>,
+    schema_indices: Arc<BTreeMap<String, SchemaIndex>>,
+    support_table: Arc<HostSupportTable>,
+}
+
+impl PreparedSchemas {
+    pub fn new(schemas: Vec<ModuleSchema>) -> Result<Self, String> {
         let refs: Vec<&ModuleSchema> = schemas.iter().collect();
-        let support_table = HostSupportTable::generate(&refs).map_err(|errs| {
+        let support_table = Arc::new(HostSupportTable::generate(&refs).map_err(|errs| {
             errs.into_iter()
                 .map(|e| e.to_string())
                 .collect::<Vec<_>>()
                 .join("; ")
-        })?;
+        })?);
         let mut schema_map = BTreeMap::new();
         let mut schema_indices = BTreeMap::new();
         for s in schemas {
@@ -493,6 +495,42 @@ impl ModuleDoor {
             schema_map.insert(pkg, s);
         }
         Ok(Self {
+            schemas: Arc::new(schema_map),
+            schema_indices: Arc::new(schema_indices),
+            support_table,
+        })
+    }
+}
+
+impl ModuleDoor {
+    pub fn new(
+        session_id: u64,
+        generation: u64,
+        target: Target,
+        schemas: Vec<ModuleSchema>,
+        grants: SessionGrants,
+        active_prewarm: bool,
+    ) -> Result<Self, String> {
+        let prepared = PreparedSchemas::new(schemas)?;
+        Ok(Self::from_prepared(
+            session_id,
+            generation,
+            target,
+            &prepared,
+            grants,
+            active_prewarm,
+        ))
+    }
+
+    pub fn from_prepared(
+        session_id: u64,
+        generation: u64,
+        target: Target,
+        prepared: &PreparedSchemas,
+        grants: SessionGrants,
+        active_prewarm: bool,
+    ) -> Self {
+        Self {
             session_id,
             generation,
             target,
@@ -501,9 +539,9 @@ impl ModuleDoor {
             next_request_id: 0,
             next_busy_token: 0,
             next_durable_op_id: 0,
-            schemas: schema_map,
-            schema_indices,
-            support_table,
+            schemas: prepared.schemas.clone(),
+            schema_indices: prepared.schema_indices.clone(),
+            support_table: prepared.support_table.clone(),
             bindings: BTreeMap::new(),
             grants,
             leases: LeaseManager::default(),
@@ -520,7 +558,7 @@ impl ModuleDoor {
             trace: Vec::new(),
             #[cfg(test)]
             seed_allow_double_widen_support: false,
-        })
+        }
     }
 
     /// Resolves one package's session binding atomically at session open (never changed mid-session).

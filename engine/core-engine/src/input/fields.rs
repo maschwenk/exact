@@ -48,6 +48,7 @@ mod passwords {
     };
 
     /// A field that can be a password field, and the root state that it shows.
+    #[derive(Clone)]
     struct Password {
         declaration: u32,
         /// The app cannot turn it into a plain field.
@@ -137,6 +138,13 @@ mod passwords {
 
     #[cfg(exact_engine_development)]
     impl Passwords {
+        pub(crate) fn clone_fresh(&self) -> Self {
+            Self {
+                fields: self.fields.clone(),
+                ..Default::default()
+            }
+        }
+
         pub(crate) fn hide_previous(&self, write: &mut Write) {
             if let Some(hidden) = self.masked.get(&write.slot) {
                 hide_strings(&mut write.value, |s| {

@@ -31,9 +31,43 @@ struct BodyCache {
     steps: usize,
 }
 
+#[cfg(not(exact_core_no_std))]
+pub struct SharedBodies {
+    lower: Lower,
+    by_span: std::sync::RwLock<FastMap<Span, alloc::boxed::Box<[Step]>>>,
+}
+
+#[cfg(not(exact_core_no_std))]
+impl SharedBodies {
+    pub fn new(lower: Lower) -> Self {
+        Self {
+            lower,
+            by_span: std::sync::RwLock::new(FastMap::new()),
+        }
+    }
+
+    fn resolve(&self, plan: &Plan, code: Code) -> Result<Rc<[Step]>, String> {
+        let key = span(code);
+        if let Ok(guard) = self.by_span.read() {
+            if let Some(steps) = guard.get(&key) {
+                return Ok(Rc::from(steps.as_ref()));
+            }
+        }
+        let bytes = plan.code_at(code);
+        let lowered = (self.lower)(&bytes)?.into_boxed_slice();
+        let rc = Rc::from(lowered.as_ref());
+        if let Ok(mut guard) = self.by_span.write() {
+            guard.entry(key).or_insert(lowered);
+        }
+        Ok(rc)
+    }
+}
+
 #[derive(Default)]
 pub struct Bodies {
     lower: Option<Lower>,
+    #[cfg(not(exact_core_no_std))]
+    shared: Option<alloc::sync::Arc<SharedBodies>>,
     cache: RefCell<BodyCache>,
 }
 
@@ -41,6 +75,18 @@ impl Bodies {
     pub fn new(lower: Lower) -> Self {
         Self {
             lower: Some(lower),
+            #[cfg(not(exact_core_no_std))]
+            shared: None,
+            cache: RefCell::default(),
+        }
+    }
+
+    #[cfg(not(exact_core_no_std))]
+    pub fn with_shared(shared: alloc::sync::Arc<SharedBodies>) -> Self {
+        let lower = shared.lower;
+        Self {
+            lower: Some(lower),
+            shared: Some(shared),
             cache: RefCell::default(),
         }
     }
@@ -50,6 +96,13 @@ impl Bodies {
         let cache = self.cache.borrow();
         if let Some(steps) = cache.by_span.get(&key) {
             return Ok(steps.clone());
+        }
+        #[cfg(not(exact_core_no_std))]
+        if let Some(shared) = &self.shared {
+            drop(cache);
+            let steps = shared.resolve(plan, code)?;
+            self.cache.borrow_mut().by_span.insert(key, steps.clone());
+            return Ok(steps);
         }
         let bytes = plan.code_at(code);
         let hash = bytes.digest();
@@ -137,6 +190,14 @@ impl Sites {
             arguments: Bodies::new(lower),
             ..Self::default()
         })
+    }
+
+    #[cfg(not(exact_core_no_std))]
+    pub fn with_shared(shared: alloc::sync::Arc<SharedBodies>) -> Self {
+        Self {
+            arguments: Bodies::with_shared(shared),
+            ..Self::default()
+        }
     }
     pub fn mount(
         &mut self,

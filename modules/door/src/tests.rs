@@ -1260,3 +1260,29 @@ fn a_call_starts_only_a_program_that_the_grant_names() {
     assert!(!available(nothing_named));
     assert!(!available(SessionGrants::default()));
 }
+
+#[test]
+fn prepared_schemas_reuses_indices_with_independent_door_state() {
+    let prepared = PreparedSchemas::new(vec![door_test_schema()]).unwrap();
+    let mut grants = SessionGrants::default();
+    grants.allow_capability("demo.use");
+    let mut door_a = ModuleDoor::from_prepared(1, 1, Target::Ios, &prepared, grants.clone(), false);
+    let door_b = ModuleDoor::from_prepared(2, 1, Target::Ios, &prepared, grants, false);
+    let slices = ["core".to_owned()].into();
+    door_a
+        .bind_package(
+            "@exact/demo",
+            "default",
+            Binding::Double,
+            slices,
+            true,
+            PermissionState::Granted,
+        )
+        .unwrap();
+    assert!(door_a
+        .availability("@exact/demo", "core", &BTreeMap::new())
+        .is_callable());
+    assert!(!door_b
+        .availability("@exact/demo", "core", &BTreeMap::new())
+        .is_callable());
+}

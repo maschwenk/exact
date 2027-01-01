@@ -161,6 +161,143 @@ impl LayoutReads {
     }
 }
 
+#[cfg(not(exact_core_no_std))]
+type PooledRegionProgram = (crate::RegionLinks, Box<dyn core::any::Any>);
+
+#[cfg(not(exact_core_no_std))]
+struct RegionProgramPool {
+    entries: Vec<(alloc::sync::Weak<BootCache>, u32, Vec<PooledRegionProgram>)>,
+}
+
+/// Caller-scoped, single-thread pool for reusing immutable lowered region programs across
+/// repeated boots of the same [`Admitted`] plan (e.g. per verification worker thread).
+/// Holds zero process-wide or thread-local static state (P12).
+#[cfg(not(exact_core_no_std))]
+pub struct RegionReuse {
+    pool: core::cell::RefCell<RegionProgramPool>,
+}
+
+#[cfg(not(exact_core_no_std))]
+impl Default for RegionReuse {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(not(exact_core_no_std))]
+impl RegionReuse {
+    pub fn new() -> Self {
+        Self {
+            pool: core::cell::RefCell::new(RegionProgramPool {
+                entries: Vec::new(),
+            }),
+        }
+    }
+
+    pub(super) fn take(
+        &self,
+        cache: &alloc::sync::Arc<BootCache>,
+        select: u32,
+    ) -> Option<PooledRegionProgram> {
+        let probe = alloc::sync::Arc::downgrade(cache);
+        let mut pool = self.pool.borrow_mut();
+        pool.entries.retain(|(weak, _, _)| weak.strong_count() > 0);
+        pool.entries
+            .iter_mut()
+            .find(|(weak, sel, _)| *sel == select && weak.ptr_eq(&probe))
+            .and_then(|(_, _, items)| items.pop())
+    }
+
+    pub(super) fn put(
+        &self,
+        cache: &alloc::sync::Arc<BootCache>,
+        select: u32,
+        link: crate::RegionLinks,
+        program: Box<dyn core::any::Any>,
+    ) {
+        crate::tabs::reset_pooled_program(program.as_ref());
+        let probe = alloc::sync::Arc::downgrade(cache);
+        let Ok(mut pool) = self.pool.try_borrow_mut() else {
+            return;
+        };
+        pool.entries.retain(|(weak, _, _)| weak.strong_count() > 0);
+        if let Some((_, _, items)) = pool
+            .entries
+            .iter_mut()
+            .find(|(weak, sel, _)| *sel == select && weak.ptr_eq(&probe))
+        {
+            if items.len() < 4 {
+                items.push((link, program));
+            }
+            return;
+        }
+        if pool.entries.len() >= 2 {
+            pool.entries.remove(0);
+        }
+        pool.entries.push((probe, select, vec![(link, program)]));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.pool
+            .borrow()
+            .entries
+            .iter()
+            .map(|(_, _, items)| items.len())
+            .sum()
+    }
+}
+
+#[cfg(not(exact_core_no_std))]
+pub(crate) struct BootCache {
+    pub(super) bodies: alloc::sync::Arc<exact_core_regions::mounted::SharedBodies>,
+    pub(super) schedule: std::sync::OnceLock<(
+        Vec<exact_plan::NodesId>,
+        Option<(exact_plan::NodesId, usize)>,
+    )>,
+    pub(super) derive_order: std::sync::OnceLock<Result<(Vec<usize>, Vec<usize>), &'static str>>,
+    pub(super) failure_readers: std::sync::OnceLock<Vec<usize>>,
+    pub(super) counts: std::sync::OnceLock<(usize, usize, usize, usize)>,
+    pub(super) baked: std::sync::OnceLock<
+        Option<alloc::sync::Arc<dyn exact_core::style_ir::literal::Baked + Send + Sync>>,
+    >,
+    pub(super) window_regions: std::sync::OnceLock<BTreeSet<u32>>,
+    paint_rows: std::sync::Mutex<Vec<crate::paint::PaintRows>>,
+}
+
+#[cfg(not(exact_core_no_std))]
+impl BootCache {
+    fn new(lower: fn(&[u8]) -> Result<Vec<exact_core_eval::Step>, String>) -> Self {
+        Self {
+            bodies: alloc::sync::Arc::new(exact_core_regions::mounted::SharedBodies::new(lower)),
+            schedule: std::sync::OnceLock::new(),
+            derive_order: std::sync::OnceLock::new(),
+            failure_readers: std::sync::OnceLock::new(),
+            counts: std::sync::OnceLock::new(),
+            baked: std::sync::OnceLock::new(),
+            window_regions: std::sync::OnceLock::new(),
+            paint_rows: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn take_paint_rows(&self) -> Option<crate::paint::PaintRows> {
+        self.paint_rows.lock().ok()?.pop()
+    }
+
+    pub(crate) fn return_paint_rows(&self, paint: crate::paint::PaintRows) {
+        if let Ok(mut items) = self.paint_rows.lock() {
+            if items.len() < 32 {
+                items.push(paint);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paint_rows_len(&self) -> usize {
+        self.paint_rows.lock().map_or(0, |items| items.len())
+    }
+}
+
 /// A plan these links admitted under this selection, with the constructs admission
 /// counted. It boots that plan alone, under those links: admission is a function of the
 /// plan, the links and the selection, so a product that admitted its plan when it was
@@ -171,6 +308,8 @@ pub struct Admitted<const DATA: bool, const SELECT: u32> {
     pub(super) plan: crate::PlanRef,
     pub(super) links: crate::Links,
     pub(super) used: crate::Counts,
+    #[cfg(not(exact_core_no_std))]
+    pub(super) boot_cache: alloc::sync::Arc<BootCache>,
     #[cfg(not(exact_core_product))]
     pub development: Option<Box<DevelopmentLaunch>>,
     #[cfg(not(exact_core_no_std))]
@@ -225,6 +364,8 @@ impl<const DATA: bool, const SELECT: u32> Admitted<DATA, SELECT> {
             plan: crate::IntoPlan::into_plan(input),
             links,
             used: admission.used,
+            #[cfg(not(exact_core_no_std))]
+            boot_cache: alloc::sync::Arc::new(BootCache::new(links.body.lower)),
             #[cfg(not(exact_core_product))]
             development: None,
             #[cfg(not(exact_core_no_std))]
@@ -295,6 +436,55 @@ impl<const DATA: bool, const SELECT: u32> Admitted<DATA, SELECT> {
         host_facts: Option<exact_core_data::host_facts::HostFacts>,
         kept_seed: Option<&exact_core_data::kept::KeptImage>,
     ) -> Result<Session<DATA, SELECT>, String> {
+        #[cfg(not(exact_core_no_std))]
+        {
+            self.boot_with_kept_reusing(
+                id,
+                space,
+                location,
+                now_ms,
+                launch_rooted,
+                split_geom,
+                host_facts,
+                kept_seed,
+                None,
+            )
+        }
+        #[cfg(exact_core_no_std)]
+        {
+            crate::theme::in_batch(&self.links, &self.plan, || {
+                mount::boot_admitted::<DATA, SELECT, false>(
+                    self,
+                    id.into(),
+                    space,
+                    location,
+                    now_ms,
+                    launch_rooted,
+                    split_geom,
+                    host_facts,
+                    kept_seed,
+                    None,
+                )
+            })
+        }
+    }
+
+    /// As [`Self::boot_with_kept`], optionally borrowing/returning lowered region programs from
+    /// a caller-scoped [`RegionReuse`] pool.
+    #[cfg(not(exact_core_no_std))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn boot_with_kept_reusing(
+        &self,
+        id: impl Into<exact_core::layout_seam::SessionInputs>,
+        space: Constraints,
+        location: &str,
+        now_ms: f64,
+        launch_rooted: Option<crate::LaunchRoute>,
+        split_geom: exact_core_eval::routes::ViewportGeometry,
+        host_facts: Option<exact_core_data::host_facts::HostFacts>,
+        kept_seed: Option<&exact_core_data::kept::KeptImage>,
+        region_reuse: Option<&alloc::rc::Rc<RegionReuse>>,
+    ) -> Result<Session<DATA, SELECT>, String> {
         crate::theme::in_batch(&self.links, &self.plan, || {
             mount::boot_admitted::<DATA, SELECT, false>(
                 self,
@@ -307,7 +497,82 @@ impl<const DATA: bool, const SELECT: u32> Admitted<DATA, SELECT> {
                 host_facts,
                 kept_seed,
                 None,
+                region_reuse,
             )
         })
+    }
+}
+
+#[cfg(all(test, not(exact_core_no_std)))]
+mod pool_tests {
+    use super::*;
+    use alloc::rc::Rc;
+
+    /// Dropping a session normally recycles its pooled `PaintRows` and `RegionProgram`, whereas
+    /// unwinding from a panic discards both so crashed state is never reused by later sessions.
+    #[test]
+    fn panicking_session_never_recycles_paint_rows_or_region_program() {
+        let source = r##"component App:
+  state shown = true
+  view:
+    column:
+      background-color="#ffffff"
+      if shown:
+        text "hello"
+"##;
+        let plan = Plan::decode(&contract::compile(source).unwrap().encode()).unwrap();
+        let admitted = Admitted::<false, { u32::MAX }>::new(plan, crate::tests::DYNAMIC).unwrap();
+        let reuse = Rc::new(RegionReuse::new());
+        let space = Constraints::new(390 * 64, 844 * 64);
+
+        // Normal boot + drop recycles both PaintRows and RegionProgram.
+        {
+            let _session = admitted
+                .boot_with_kept_reusing(
+                    1u64,
+                    space,
+                    "/",
+                    0.0,
+                    None,
+                    exact_core_eval::routes::ViewportGeometry::new(390, false),
+                    None,
+                    None,
+                    Some(&reuse),
+                )
+                .unwrap();
+        }
+        assert_eq!(admitted.boot_cache.paint_rows_len(), 1);
+        assert_eq!(reuse.len(), 1);
+
+        // Borrow both pooled items in a session that panics during unwind.
+        let panicking = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _session = admitted
+                .boot_with_kept_reusing(
+                    2u64,
+                    space,
+                    "/",
+                    0.0,
+                    None,
+                    exact_core_eval::routes::ViewportGeometry::new(390, false),
+                    None,
+                    None,
+                    Some(&reuse),
+                )
+                .unwrap();
+            assert_eq!(admitted.boot_cache.paint_rows_len(), 0);
+            assert_eq!(reuse.len(), 0);
+            panic!("simulated session crash");
+        }));
+        assert!(panicking.is_err());
+        assert_eq!(
+            admitted.boot_cache.paint_rows_len(),
+            0,
+            "panicking session must not recycle PaintRows"
+        );
+        assert_eq!(
+            reuse.len(),
+            0,
+            "panicking session must not recycle RegionProgram"
+        );
     }
 }

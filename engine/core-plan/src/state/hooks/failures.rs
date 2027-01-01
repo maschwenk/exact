@@ -171,6 +171,7 @@ pub(super) enum FailureTarget {
 
 struct FailureObserver<'a, S: Scope> {
     plan: &'a Plan,
+    bodies: &'a Bodies,
     inner: &'a mut S,
     use_chain: &'a [u32],
     target: Option<FailureTarget>,
@@ -195,9 +196,7 @@ impl<S: Scope> Scope for FailureObserver<'_, S> {
             if let Some(offset) = derive.checked_sub(def.props.start) {
                 if offset < def.props.len {
                     if let Some(arg_id) = u.args.iter().nth(offset as usize) {
-                        let Ok(steps) =
-                            exact_core_eval::lower(&plan.code_at(plan.arg(arg_id).expr))
-                        else {
+                        let Ok(steps) = self.bodies.resolve(plan, plan.arg(arg_id).expr) else {
                             break;
                         };
                         if self.depth == 64 {
@@ -240,7 +239,7 @@ impl<S: Scope> Scope for FailureObserver<'_, S> {
             return Err(Trap::IterationLimit { pc });
         };
         self.remaining = next;
-        let Ok(steps) = exact_core_eval::lower(&self.plan.code_at(row.body)) else {
+        let Ok(steps) = self.bodies.resolve(self.plan, row.body) else {
             return self.inner.derive(index, pc);
         };
         self.depth += 1;
@@ -328,7 +327,7 @@ fn observe<const DATA: bool>(
     target: Option<FailureTarget>,
     replaced: &[(SlotsId, Value)],
 ) -> Result<Option<(Value, bool)>, String> {
-    let Ok(steps) = exact_core_eval::lower(&plan.code_at(code)) else {
+    let Ok(steps) = state.bodies.resolve(plan, code) else {
         return Ok(None);
     };
     let mut image = Image::<DATA>::new(state, changes);
@@ -337,6 +336,7 @@ fn observe<const DATA: bool>(
     }
     let mut obs = FailureObserver {
         plan,
+        bodies: &state.bodies,
         inner: &mut image,
         use_chain,
         target,

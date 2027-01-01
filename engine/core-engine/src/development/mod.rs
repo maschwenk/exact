@@ -146,7 +146,7 @@ impl Locations {
     }
 }
 
-type Admissions = [std::cell::OnceCell<Result<Admitted<true, { u32::MAX }>, String>>; 5];
+type Admissions = [std::sync::OnceLock<Result<Arc<PreparedShell<true, { u32::MAX }>>, String>>; 5];
 
 type Declarations = BTreeMap<(Declaration, String), Place>;
 
@@ -180,8 +180,9 @@ pub struct Compiled {
     plan: exact_core_plan::PlanRef,
     portable: Admissions,
     native: Admissions,
-    left_out: std::cell::OnceCell<String>,
-    dev: DevState,
+    left_out: std::sync::OnceLock<String>,
+    sites: SourceSites,
+    directory: PathBuf,
     map: Arc<SourceMap>,
 }
 
@@ -268,22 +269,25 @@ impl Compiled {
 
     /// [`Compiled::mapped`] with what [`SourceSites::read`] gave for the same plan.
     pub fn with_sites<D: Into<PathBuf>>(plan: Plan, sites: SourceSites, directory: D) -> Self {
-        let mut dev = DevState::new(sites.locations, DEFAULT_VIEWPORT);
-        dev.directory = directory.into();
-        dev.declarations = sites.declarations;
         let manifest = sites.map.compiled_app_root().join("app.json");
-        dev.map = Some(sites.map.clone());
         Self {
             clipboard_writer: exact_core_link::app_clipboard_writer(&plan, &manifest),
-            map: sites.map,
+            map: sites.map.clone(),
             plan: plan.into(),
             portable: Default::default(),
             native: Default::default(),
             left_out: Default::default(),
-            dev,
+            sites,
+            directory: directory.into(),
         }
     }
 }
+
+#[cfg(not(exact_core_no_std))]
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Compiled>();
+};
 
 #[derive(Clone)]
 pub(super) struct DevState {
@@ -400,14 +404,18 @@ impl DevState {
     }
 
     fn display_file(&self, path: &Path) -> String {
-        let inside = |path: &Path| Some(path.strip_prefix(&self.directory).ok()?.to_owned());
-        // The map can name a file through a symbolic link, such as `/var` on macOS.
-        inside(path)
-            .or_else(|| inside(&path.canonicalize().ok()?))
-            .unwrap_or_else(|| path.into())
-            .display()
-            .to_string()
+        display_file_in(&self.directory, path)
     }
+}
+
+fn display_file_in(directory: &Path, path: &Path) -> String {
+    let inside = |path: &Path| Some(path.strip_prefix(directory).ok()?.to_owned());
+    // The map can name a file through a symbolic link, such as `/var` on macOS.
+    inside(path)
+        .or_else(|| inside(&path.canonicalize().ok()?))
+        .unwrap_or_else(|| path.into())
+        .display()
+        .to_string()
 }
 
 impl InspectionState {
@@ -483,7 +491,17 @@ impl CoreEngine {
 
     /// Verify a native scene without enabling authored input simulation.
     pub fn compiled_for_verification(app: &Compiled, session: u64) -> Result<Self, String> {
-        Self::development(app, session, false, Mode::Verification)
+        Self::development_with_reuse(app, session, false, Mode::Verification, None)
+    }
+
+    /// As [`Self::compiled_for_verification`], reusing immutable lowered region programs across
+    /// forks via a caller-scoped per-thread [`ForkReuse`] pool.
+    pub fn compiled_for_verification_with_reuse(
+        app: &Compiled,
+        session: u64,
+        reuse: &ForkReuse,
+    ) -> Result<Self, String> {
+        Self::development_with_reuse(app, session, false, Mode::Verification, Some(reuse))
     }
 
     /// Authored tests can exercise actions without presenting the native scene.
@@ -517,6 +535,16 @@ impl CoreEngine {
         session: u64,
         accounts: bool,
         mode: Mode,
+    ) -> Result<Self, String> {
+        Self::development_with_reuse(app, session, accounts, mode, None)
+    }
+
+    fn development_with_reuse(
+        app: &Compiled,
+        session: u64,
+        accounts: bool,
+        mode: Mode,
+        reuse: Option<&ForkReuse>,
     ) -> Result<Self, String> {
         use exact_core_plan::{native_tables::NativeTables, StyleColumn};
         let plan = &app.plan;
@@ -577,11 +605,17 @@ impl CoreEngine {
             if accounts {
                 return Self::selected(plan, session, host, links);
             }
-            Self::product_with(app.plan.clone(), session, host, links, |plan, links| {
-                cache[index]
-                    .get_or_init(|| Admitted::new(plan, links))
-                    .clone()
-            })
+            let prepared = cache[index]
+                .get_or_init(|| {
+                    let mut links = links;
+                    links.style_column.get_or_insert(column);
+                    routing::link::<true>(&mut links);
+                    let admitted = Admitted::new(app.plan.clone(), links)?;
+                    Self::prepare_shell(admitted).map(Arc::new)
+                })
+                .as_ref()
+                .map_err(Clone::clone)?;
+            Self::with_prepared_shell(prepared, session, host, reuse)
         };
         let native = match silent {
             true => &NativeTables::SILENT_UIKIT_TEST,
@@ -634,7 +668,10 @@ impl CoreEngine {
         {
             engine.set_window_name("main".into());
         }
-        let mut dev = app.dev.clone();
+        let mut dev = DevState::new(app.sites.locations.clone(), DEFAULT_VIEWPORT);
+        dev.directory = app.directory.clone();
+        dev.declarations = app.sites.declarations.clone();
+        dev.map = Some(app.map.clone());
         dev.authored = test;
         if silent || test && !plan.sounds.is_empty() {
             let manifest = app.map.compiled_app_root().join("app.json");

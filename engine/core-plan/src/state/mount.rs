@@ -44,6 +44,7 @@ pub(super) fn boot_admitted<const DATA: bool, const SELECT: u32, const CARRY: bo
     host_facts: Option<exact_core_data::host_facts::HostFacts>,
     kept_seed: Option<&exact_core_data::kept::KeptImage>,
     carry: Option<&mut terminal_reload::CarrySeed<'_>>,
+    #[cfg(not(exact_core_no_std))] region_reuse: Option<&alloc::rc::Rc<boot::RegionReuse>>,
 ) -> Result<Session<DATA, SELECT>, String> {
     let (plan, links, used) = (&admitted.plan, admitted.links, &admitted.used);
     let p = &**plan;
@@ -127,11 +128,26 @@ pub(super) fn boot_admitted<const DATA: bool, const SELECT: u32, const CARRY: bo
         shaper_hook,
     )?;
     core.set_layout_driver(driver);
-    let (order, marker) = if links.mounts_scene() {
+    #[cfg(not(exact_core_no_std))]
+    let (order_slice, marker) = {
+        let (order, marker) = admitted.boot_cache.schedule.get_or_init(|| {
+            if links.mounts_scene() {
+                translate::schedule(p, links.regions)
+            } else {
+                Default::default()
+            }
+        });
+        (order.as_slice(), *marker)
+    };
+    #[cfg(exact_core_no_std)]
+    let (order_owned, marker) = if links.mounts_scene() {
         translate::schedule(p, links.regions)
     } else {
         Default::default()
     };
+    #[cfg(exact_core_no_std)]
+    let order_slice = order_owned.as_slice();
+    let order = order_slice;
     let stateful_flag = needs_session(p, used, links.opcodes);
     // The column that carries `visibility` is a session's.
     let stateful_flag = stateful_flag
@@ -139,19 +155,36 @@ pub(super) fn boot_admitted<const DATA: bool, const SELECT: u32, const CARRY: bo
             && links.carries_visibility()
             && crate::visibility::selected(used);
     if SELECT & crate::MOUNTED_STYLE != 0 && links.mounts_scene() {
-        session.styles = crate::baked::mount_operands(&session.plan, links, stateful_flag);
+        #[cfg(not(exact_core_no_std))]
+        {
+            #[cfg(exact_dials)]
+            let paint_pool = (!p.has_dials()).then(|| admitted.boot_cache.clone());
+            #[cfg(not(exact_dials))]
+            let paint_pool = Some(admitted.boot_cache.clone());
+            session.styles = crate::baked::mount_operands_cached(
+                &session.plan,
+                links,
+                stateful_flag,
+                paint_pool,
+                &admitted.boot_cache.baked,
+            );
+        }
+        #[cfg(exact_core_no_std)]
+        {
+            session.styles = crate::baked::mount_operands(&session.plan, links, stateful_flag);
+        }
         #[cfg(exact_dials)]
         if p.has_dials() {
             crate::dials::refill(&mut session.styles, core);
             let paint = session.styles.as_ref().and_then(|s| s.paint());
-            core.link_dial_paint(crate::dials::readers(p, &links, paint, &order));
+            core.link_dial_paint(crate::dials::readers(p, &links, paint, order));
         }
         if let Some(paint) = session.styles.as_ref().and_then(|s| s.paint()) {
             if !p.theme.is_empty() && links.theme.is_some_and(|t| t.batch.is_some()) {
-                paint.warm(p, &order);
+                paint.warm(p, order);
             }
             if let Some(link) = paint.link_body {
-                link(paint, p, core, &order);
+                link(paint, p, core, order);
             }
         }
     }
@@ -161,7 +194,7 @@ pub(super) fn boot_admitted<const DATA: bool, const SELECT: u32, const CARRY: bo
         links.lookup::<SELECT>(),
         links,
         stateful_flag,
-        &order,
+        order,
     )?;
     if SELECT & crate::STATEFUL == 0 || !stateful_flag {
         session.mounted.names = core
@@ -177,7 +210,7 @@ pub(super) fn boot_admitted<const DATA: bool, const SELECT: u32, const CARRY: bo
     stateful::<DATA, SELECT, CARRY>(
         session,
         admitted,
-        &order,
+        order,
         marker,
         &launch,
         location,
@@ -187,6 +220,8 @@ pub(super) fn boot_admitted<const DATA: bool, const SELECT: u32, const CARRY: bo
         host_facts,
         carry,
         kept_seed,
+        #[cfg(not(exact_core_no_std))]
+        region_reuse,
     )
 }
 
@@ -205,6 +240,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
     host_facts: Option<exact_core_data::host_facts::HostFacts>,
     mut carry: Option<&mut terminal_reload::CarrySeed<'_>>,
     kept_seed: Option<&exact_core_data::kept::KeptImage>,
+    #[cfg(not(exact_core_no_std))] region_reuse: Option<&alloc::rc::Rc<boot::RegionReuse>>,
 ) -> Result<Session<DATA, SELECT>, String> {
     let (links, used) = (admitted.links, &admitted.used);
     let plan = session.plan.clone();
@@ -234,6 +270,19 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
     };
     let lower = links.body.lower;
     let evaluator = links.run.ok_or("link the evaluator for a stateful plan")?;
+    #[cfg(not(exact_core_no_std))]
+    let failure_readers = admitted
+        .boot_cache
+        .failure_readers
+        .get_or_init(|| {
+            if DATA && used.contains_key("opcode.FailureResource") {
+                data::failure_readers(p)
+            } else {
+                Vec::new()
+            }
+        })
+        .clone();
+    #[cfg(exact_core_no_std)]
     let failure_readers = if DATA && used.contains_key("opcode.FailureResource") {
         data::failure_readers(p)
     } else {
@@ -249,23 +298,56 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
     } else {
         0
     };
-    let mutations = delivered::mutations::<DATA, SELECT>(p);
-    let (root_order, dependent_joins) = crate::code::derive_order::<DATA, SELECT>(
-        p,
-        DATA && links
+    let track_joins = DATA
+        && links
             .data
             .is_some_and(|d| d.members != exact_core_data::Members::None)
-            && used.get("resources.each").is_some_and(|&n| n > 1),
-    )?;
+        && used.get("resources.each").is_some_and(|&n| n > 1);
+    #[cfg(not(exact_core_no_std))]
+    let (root_order, dependent_joins) = {
+        let cached = admitted
+            .boot_cache
+            .derive_order
+            .get_or_init(|| crate::code::derive_order::<DATA, SELECT>(p, track_joins));
+        match cached {
+            Ok((ro, dj)) => (ro.as_slice(), dj.as_slice()),
+            Err(e) => return Err((*e).into()),
+        }
+    };
+    #[cfg(exact_core_no_std)]
+    let (root_order_owned, dependent_joins_owned) =
+        crate::code::derive_order::<DATA, SELECT>(p, track_joins)?;
+    #[cfg(exact_core_no_std)]
+    let (root_order, dependent_joins) = (
+        root_order_owned.as_slice(),
+        dependent_joins_owned.as_slice(),
+    );
     // Owned slots live in their instances. A settled derive defines one cell
     // even when it aliases a slot, while an at-read body defines none.
-    let roots = p.slots.iter().filter(|s| s.owner.is_none()).count();
-    let (settled, settled_len) = p
-        .derives
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| !d.unsettled)
-        .fold((0, 0), |(n, _), (i, _)| (n + 1, i + 1));
+    #[cfg(not(exact_core_no_std))]
+    let (mutations, roots, settled, settled_len) = *admitted.boot_cache.counts.get_or_init(|| {
+        let mutations = delivered::mutations::<DATA, SELECT>(p);
+        let roots = p.slots.iter().filter(|s| s.owner.is_none()).count();
+        let (settled, settled_len) = p
+            .derives
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| !d.unsettled)
+            .fold((0, 0), |(n, _), (i, _)| (n + 1, i + 1));
+        (mutations, roots, settled, settled_len)
+    });
+    #[cfg(exact_core_no_std)]
+    let (mutations, roots, settled, settled_len) = {
+        let mutations = delivered::mutations::<DATA, SELECT>(p);
+        let roots = p.slots.iter().filter(|s| s.owner.is_none()).count();
+        let (settled, settled_len) = p
+            .derives
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| !d.unsettled)
+            .fold((0, 0), |(n, _), (i, _)| (n + 1, i + 1));
+        (mutations, roots, settled, settled_len)
+    };
     core.reserve_cells(roots + settled + resource_slots + mutations * 2)
         .map_err(|e| format!("{e:?}"))?;
     let (geometry, data) = if DATA && crate::uses_data(p, used) {
@@ -291,61 +373,73 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
     if layout_reads.any && !LayoutReads::LINKED {
         return Err("Actions read layout. Regenerate the product links for this plan".into());
     }
-    let mut state = State {
-        #[cfg(exact_dials)]
-        dials: crate::dials::Inks::of(p, &links),
-        #[cfg(not(exact_core_no_std))]
-        settings: admitted.settings.clone(),
-        #[cfg(not(exact_core_no_std))]
-        layout_reads,
-        #[cfg(not(exact_core_no_std))]
-        layout_actions: if layout_reads.any {
+    let mut state = State::default();
+    #[cfg(exact_dials)]
+    {
+        state.dials = crate::dials::Inks::of(p, &links);
+    }
+    #[cfg(not(exact_core_no_std))]
+    {
+        state.settings = admitted.settings.clone();
+        state.layout_reads = layout_reads;
+        state.layout_actions = if layout_reads.any {
             vec![core::cell::OnceCell::new(); p.actions.len()].into_boxed_slice()
         } else {
             Box::default()
-        },
-        #[cfg(not(exact_core_product))]
-        sent: admitted
+        };
+    }
+    #[cfg(not(exact_core_product))]
+    {
+        state.sent = admitted
             .development
             .as_ref()
             .filter(|d| d.watch_sends)
-            .map(|_| Box::default()),
-        plan: Some(plan.clone()),
-        settled_ms: now_ms,
-        now_ms,
-        routes,
-        split_geometry: (p.router.is_some()).then_some(split_geom),
-        run: Some(evaluator),
-        columns: links.selected_columns::<SELECT>(),
-        no_grid: links.product.is_some_and(|product| !product.grid),
-        derives: vec![None; settled_len],
-        mutation_start: p.slots.len() + resource_slots,
-        graph: Bindings::new(p.slots.len() + settled + resource_slots + mutations * 2),
-        bodies: Bodies::new(lower),
-        order_members: !dependent_joins.is_empty(),
-        visit_inputs: links
-            .data
-            .and_then(|d| d.visit_inputs)
-            .filter(|_| !p.visit_inputs.is_empty()),
-        #[cfg(exact_visit_status)]
-        visit_status: p.visit_status().collect(),
-        schedule: DATA && SELECT & crate::SCHEDULED != 0 && links.data.is_some_and(|d| d.schedule),
-        geometry,
-        data,
-        live_times: links
-            .selected_columns::<SELECT>()
-            .filter(|_| crate::needs_live_time(|key| used.contains_key(key)))
-            .map(|columns| {
-                Box::new(crate::live_time::LiveTimes::new(
-                    columns,
-                    host_facts.as_ref(),
-                ))
-            }),
-        kept_seed: kept_seed
-            .filter(|k| DATA && !k.entries.is_empty())
-            .map(|k| Box::new(k.clone())),
-        ..State::default()
-    };
+            .map(|_| Box::default());
+    }
+    state.plan = Some(plan.clone());
+    state.settled_ms = now_ms;
+    state.now_ms = now_ms;
+    state.routes = routes;
+    state.split_geometry = (p.router.is_some()).then_some(split_geom);
+    state.run = Some(evaluator);
+    state.columns = links.selected_columns::<SELECT>();
+    state.no_grid = links.product.is_some_and(|product| !product.grid);
+    state.derives = vec![None; settled_len];
+    state.mutation_start = p.slots.len() + resource_slots;
+    state.graph = Bindings::new(p.slots.len() + settled + resource_slots + mutations * 2);
+    #[cfg(not(exact_core_no_std))]
+    {
+        state.bodies = Bodies::with_shared(admitted.boot_cache.bodies.clone());
+    }
+    #[cfg(exact_core_no_std)]
+    {
+        state.bodies = Bodies::new(lower);
+    }
+    state.order_members = !dependent_joins.is_empty();
+    state.visit_inputs = links
+        .data
+        .and_then(|d| d.visit_inputs)
+        .filter(|_| !p.visit_inputs.is_empty());
+    #[cfg(exact_visit_status)]
+    {
+        state.visit_status = p.visit_status().collect();
+    }
+    state.schedule =
+        DATA && SELECT & crate::SCHEDULED != 0 && links.data.is_some_and(|d| d.schedule);
+    state.geometry = geometry;
+    state.data = data;
+    state.live_times = links
+        .selected_columns::<SELECT>()
+        .filter(|_| crate::needs_live_time(|key| used.contains_key(key)))
+        .map(|columns| {
+            Box::new(crate::live_time::LiveTimes::new(
+                columns,
+                host_facts.as_ref(),
+            ))
+        });
+    state.kept_seed = kept_seed
+        .filter(|k| DATA && !k.entries.is_empty())
+        .map(|k| Box::new(k.clone()));
     #[cfg(all(exact_visibility_motion, not(exact_core_no_std)))]
     if let Some(columns) = links.selected_columns::<SELECT>().filter(|c| {
         c.projects_visibility()
@@ -438,8 +532,8 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         } else if let Some(value) = changes.get(&i) {
             value.clone()
         } else {
-            evaluator(&lower(&p.code_at(row.init))?, p, &mut scope)
-                .map_err(|e| format!("slot {i}: {e:?}"))?
+            let steps = state.bodies.resolve(p, row.init)?;
+            evaluator(&steps, p, &mut scope).map_err(|e| format!("slot {i}: {e:?}"))?
         };
         journal.append(&mut scope.turn.journal);
         if !value.conforms(p, row.ty) {
@@ -516,7 +610,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
                     None
                 }
             }) {
-            lower(&p.code_at(row.body))?;
+            state.bodies.resolve(p, row.body)?;
             let cell = core
                 .derive(Expr::Read(
                     state.graph.slots[slot.0 as usize]
@@ -537,16 +631,28 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
             }
         } else {
             let name = p.str(row.name);
-            let mut body = lower(&p.code_at(row.body))?;
+            let cached = state.bodies.resolve(p, row.body)?;
+            let mut patched_vec = None;
             let mut image = Image::<DATA>::new(state, &changes);
             image.questions = Some(questions);
             if state.order_members {
                 image.deriving = index as u32;
             }
-            let patched = const { DATA && SELECT & crate::PAGINATED != 0 }
-                && append::lengths(p, &p.code_at(row.body), &mut body, image.deriving);
+            let patched = if const { DATA && SELECT & crate::PAGINATED != 0 }
+                && !p.resource_pages.is_empty()
+            {
+                let mut body = cached.to_vec();
+                let did = append::lengths(p, &p.code_at(row.body), &mut body, image.deriving);
+                if did {
+                    patched_vec = Some(body);
+                }
+                did
+            } else {
+                false
+            };
+            let steps: &[Step] = patched_vec.as_deref().unwrap_or(&cached);
             let value =
-                evaluator(&body, p, &mut image).map_err(|e| format!("derive {name}: {e:?}"))?;
+                evaluator(steps, p, &mut image).map_err(|e| format!("derive {name}: {e:?}"))?;
             if !value.conforms(p, row.ty) {
                 if value.typed(p, row.ty) {
                     return Err(format!("derive `{name}` holds a number that is not finite"));
@@ -562,7 +668,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
                     .map_err(|e| format!("{e:?}"))?,
             );
             if !reads.is_empty() {
-                if patched {
+                if let Some(body) = patched_vec.filter(|_| patched) {
                     state
                         .patched_bodies
                         .insert(state.graph.bindings.len(), body.into());
@@ -594,7 +700,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         Ok(())
     };
     if state.route_guards.is_empty() {
-        for index in root_order {
+        for &index in root_order {
             if DATA && index >= p.derives.len() {
                 let res_idx = index - p.derives.len();
                 seed_resource(&mut state, &mut questions, res_idx)?;
@@ -626,7 +732,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         let hold_slot_idx = p.route_hold_slot().map(|s| s.0);
         let mut deferred_derives = BTreeSet::new();
         let mut deferred_order = Vec::new();
-        for index in root_order {
+        for &index in root_order {
             if DATA && index >= p.derives.len() {
                 let res = index - p.derives.len();
                 if guard_res.contains(&res) {
@@ -709,8 +815,8 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         let value = if let Some(value) = restored_setting(p, &state, i) {
             value
         } else {
-            evaluator(&lower(&p.code_at(row.init))?, p, &mut scope)
-                .map_err(|e| format!("slot {i}: {e:?}"))?
+            let steps = state.bodies.resolve(p, row.init)?;
+            evaluator(&steps, p, &mut scope).map_err(|e| format!("slot {i}: {e:?}"))?
         };
         journal.append(&mut scope.turn.journal);
         if !value.conforms(p, row.ty) {
@@ -735,6 +841,13 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         state.no_grid,
         &refused_style,
     );
+    #[cfg(not(exact_core_no_std))]
+    let mut region_pool_entry: Option<(
+        alloc::rc::Rc<boot::RegionReuse>,
+        alloc::sync::Arc<boot::BootCache>,
+        u32,
+        crate::RegionLinks,
+    )> = None;
     let mut region = if let Some((parent, cut)) = marker {
         let link = links.regions.ok_or("link the declared region")?;
         let columns = links.selected_columns::<SELECT>();
@@ -747,12 +860,32 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         } else {
             None
         };
-        let program = (link.lower)(p, lower, links.region_styles::<SELECT>(), columns, template)?;
-        let (mut link, program) = if select_lists {
-            crate::lists::cells::select(p, &links, link, program)
-        } else {
-            (link, program)
+        #[cfg(not(exact_core_no_std))]
+        let (mut link, program) =
+            match region_reuse.and_then(|reuse| reuse.take(&admitted.boot_cache, SELECT)) {
+                Some(pooled) => pooled,
+                None => {
+                    let program =
+                        (link.lower)(p, lower, links.region_styles::<SELECT>(), columns, template)?;
+                    if select_lists {
+                        crate::lists::cells::select(p, &links, link, program)
+                    } else {
+                        (link, program)
+                    }
+                }
+            };
+        #[cfg(exact_core_no_std)]
+        let (mut link, program) = {
+            let program =
+                (link.lower)(p, lower, links.region_styles::<SELECT>(), columns, template)?;
+            if select_lists {
+                crate::lists::cells::select(p, &links, link, program)
+            } else {
+                (link, program)
+            }
         };
+        #[cfg(not(exact_core_no_std))]
+        let pool_link = link;
         let window_link = if const { SELECT & crate::WINDOWS != 0 } {
             crate::tabs::window_link(crate::lists::cells::authored(program.as_ref()))
         } else {
@@ -774,9 +907,24 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
             .and_then(|k| (k.rows)(program.as_ref()))
             .filter(|&region| direct || (!windowed && !rows::beside::pages(p, region)));
         let regions = if const { SELECT & crate::WINDOWS != 0 } && has_lists && !direct {
-            crate::lists::window_regions(p, &links)
-                .map(|(i, _)| i)
-                .collect()
+            #[cfg(not(exact_core_no_std))]
+            {
+                admitted
+                    .boot_cache
+                    .window_regions
+                    .get_or_init(|| {
+                        crate::lists::window_regions(p, &links)
+                            .map(|(i, _)| i)
+                            .collect()
+                    })
+                    .clone()
+            }
+            #[cfg(exact_core_no_std)]
+            {
+                crate::lists::window_regions(p, &links)
+                    .map(|(i, _)| i)
+                    .collect()
+            }
         } else {
             BTreeSet::new()
         };
@@ -855,6 +1003,15 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
                 (render(None)?, None)
             };
         journal.append(&mut image.turn.journal);
+        #[cfg(not(exact_core_no_std))]
+        if let Some(reuse) = region_reuse {
+            region_pool_entry = Some((
+                reuse.clone(),
+                admitted.boot_cache.clone(),
+                SELECT,
+                pool_link,
+            ));
+        }
         Some((
             parent,
             cut,
@@ -870,6 +1027,9 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         None
     };
     let mut owner = None;
+    #[cfg(not(exact_core_no_std))]
+    let mut mounted = Sites::with_shared(admitted.boot_cache.bodies.clone());
+    #[cfg(exact_core_no_std)]
     let mut mounted = Sites::new(p, lower)?;
     let mut fields = Vec::with_capacity(order.len());
     let datasets = core::cell::OnceCell::new();
@@ -909,13 +1069,25 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
             if paint && crate::literal_value(p, &b).is_some() {
                 continue;
             }
-            let mut body = lower(&p.code_at(b.expr))?;
+            let cached = state.bodies.resolve(p, b.expr)?;
             let mut image = Image::<DATA>::new(&state, &changes);
-            let patched = const { DATA && SELECT & crate::PAGINATED != 0 }
-                && append::lengths(p, &p.code_at(b.expr), &mut body, image.deriving);
+            let mut patched_vec = None;
+            let patched = if const { DATA && SELECT & crate::PAGINATED != 0 }
+                && !p.resource_pages.is_empty()
+            {
+                let mut body = cached.to_vec();
+                let did = append::lengths(p, &p.code_at(b.expr), &mut body, image.deriving);
+                if did {
+                    patched_vec = Some(body);
+                }
+                did
+            } else {
+                false
+            };
             image.questions = Some(&questions);
             image.shared = core::mem::take(&mut shared);
-            let value = match evaluator(&body, p, &mut image) {
+            let steps: &[Step] = patched_vec.as_deref().unwrap_or(&cached);
+            let value = match evaluator(steps, p, &mut image) {
                 Err(e)
                     if e.refused()
                         && (field.unsets_on_refusal() || settlement::mode_pin(field)) =>
@@ -929,7 +1101,9 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
                 }
                 v => Some(v.map_err(|e| format!("binding {}: {e:?}", index.0))?),
             };
-            let patched_body = patched.then(|| alloc::rc::Rc::<[Step]>::from(body));
+            let patched_body = patched_vec
+                .filter(|_| patched)
+                .map(alloc::rc::Rc::<[Step]>::from);
             journal.append(&mut image.turn.journal);
             shared = image.shared;
             let forms = if SELECT & crate::BOUND_STYLE != 0
@@ -1126,6 +1300,10 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
                 rows: kept,
                 positions,
             });
+            #[cfg(not(exact_core_no_std))]
+            {
+                state.region_pool_entry = region_pool_entry.take();
+            }
             if let Err(e) = timers::boot_instances::<DATA, SELECT>(p, &mut state, &questions) {
                 if let ActionError::Trap(trap) = e {
                     boot_trap = Some(trap);

@@ -728,16 +728,40 @@ impl<const SELECT: u32> PublicationState<SELECT> {
         _plan: &exact_plan::Plan,
         _used: &exact_core_plan::Counts,
     ) -> Self {
+        Self::with_flags(
+            scene,
+            generation,
+            sites,
+            #[cfg(not(exact_core_no_std))]
+            crate::terminal_motion::declared(_plan, _used),
+            #[cfg(all(exact_motion_results, not(exact_native)))]
+            (_used.contains_key("style.exit_animation")
+                && exact_core_plan::uses_motion_results(_plan)),
+            #[cfg(not(exact_core_no_std))]
+            _used.contains_key("style.opacity"),
+            #[cfg(exact_visible_visits)]
+            exact_core_plan::host_facts::reads_visible_visits(_plan),
+        )
+    }
+
+    pub(super) fn with_flags(
+        scene: Scene,
+        generation: u32,
+        sites: publication::Sites<SELECT>,
+        #[cfg(not(exact_core_no_std))] moves: bool,
+        #[cfg(all(exact_motion_results, not(exact_native)))] awaits_exits: bool,
+        #[cfg(not(exact_core_no_std))] fades: bool,
+        #[cfg(exact_visible_visits)] visible_visits: bool,
+    ) -> Self {
         Self {
             scene,
             generation,
             #[cfg(not(exact_core_no_std))]
-            moves: crate::terminal_motion::declared(_plan, _used),
+            moves,
             #[cfg(all(exact_motion_results, not(exact_native)))]
-            awaits_exits: _used.contains_key("style.exit_animation")
-                && exact_core_plan::uses_motion_results(_plan),
+            awaits_exits,
             #[cfg(not(exact_core_no_std))]
-            fades: _used.contains_key("style.opacity"),
+            fades,
             sites,
             numbers: Default::default(),
             last: None,
@@ -754,7 +778,7 @@ impl<const SELECT: u32> PublicationState<SELECT> {
             ))]
             measured: None,
             #[cfg(exact_visible_visits)]
-            measured: exact_core_plan::host_facts::reads_visible_visits(_plan).then(|| {
+            measured: visible_visits.then(|| {
                 Box::new(Measured {
                     presented: Some(Default::default()),
                     ..Default::default()

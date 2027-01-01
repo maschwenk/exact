@@ -273,6 +273,19 @@ struct Tabbed {
     seen: RefCell<Option<Vec<(String, String, Facts)>>>,
 }
 
+#[cfg(not(exact_core_no_std))]
+pub(crate) fn reset_pooled_program(program: &dyn Any) {
+    let authored = crate::lists::cells::authored(program);
+    if let Some(tabbed) = authored.downcast_ref::<Tabbed>() {
+        tabbed.seen.replace(None);
+        #[cfg(test)]
+        {
+            tabbed.passes.set(0);
+            tabbed.visits.set(0);
+        }
+    }
+}
+
 /// What the selection reads of one occurrence's rows: the nodes with a property it reads,
 /// in document order, the declarations of its rows at the region's parent, and the sites of
 /// its panels left waiting. A row it does not read, as a text or a list's row, changes none

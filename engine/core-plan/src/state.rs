@@ -237,6 +237,33 @@ struct State {
     running_action: core::cell::Cell<Option<u32>>,
     #[cfg(not(exact_core_no_std))]
     last_write_pcs: core::cell::RefCell<Vec<(SlotsId, u64)>>,
+    #[cfg(not(exact_core_no_std))]
+    region_pool_entry: Option<(
+        alloc::rc::Rc<boot::RegionReuse>,
+        alloc::sync::Arc<boot::BootCache>,
+        u32,
+        crate::RegionLinks,
+    )>,
+}
+
+#[cfg(not(exact_core_no_std))]
+impl Drop for State {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let (Some((reuse, cache, select, link)), Some(region)) =
+            (self.region_pool_entry.take(), self.region.as_mut())
+        else {
+            return;
+        };
+        let raw = core::mem::replace(&mut region.program, Box::new(()));
+        let inner = match raw.downcast::<Payload>() {
+            Ok(payload) => payload.program,
+            Err(other) => other,
+        };
+        reuse.put(&cache, select, link, inner);
+    }
 }
 /// The route link installs the table and its destructor together.
 type MountedRoutes = Box<dyn core::borrow::BorrowMut<exact_core_eval::routes::Routes>>;
@@ -1172,11 +1199,13 @@ fn eval(
 
 mod boot;
 use boot::launchable;
+#[cfg(not(exact_core_no_std))]
+pub(crate) use boot::BootCache;
 #[cfg(not(exact_core_product))]
 pub use boot::DevelopmentLaunch;
-#[cfg(not(exact_core_no_std))]
-pub use boot::LayoutReads;
 pub use boot::{boot_linked, boot_product, boot_selected, Admitted};
+#[cfg(not(exact_core_no_std))]
+pub use boot::{LayoutReads, RegionReuse};
 
 /// Each distinct refusal is journaled once per commit.
 /// The field bodies a render evaluated, over every node it produced.

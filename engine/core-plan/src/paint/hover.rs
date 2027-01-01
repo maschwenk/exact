@@ -158,30 +158,51 @@ struct Held {
     #[cfg(exact_dials)]
     dialed: Box<[(Option<StyleId>, Box<crate::modes::Moded>)]>,
     /// The looks at the values that the dials last had here, for all mounts of the node.
-    #[cfg(exact_dials)]
+    #[cfg(all(exact_dials, exact_core_no_std))]
     filled: core::cell::RefCell<(Box<[u64]>, Box<[Look]>)>,
+    #[cfg(all(exact_dials, not(exact_core_no_std)))]
+    filled: std::sync::RwLock<(Box<[u64]>, Box<[Look]>)>,
 }
 
 impl Held {
     /// The look in `mode`, at the values that the dials have.
     fn at(&self, core: &CoreSession, mode: u8) -> Option<Look> {
-        let of = |looks: &[Look]| looks.get(usize::from(mode)).or(looks.first()).copied();
         #[cfg(exact_dials)]
         if !self.dialed.is_empty() {
-            self.fill(&core.modes().dials);
-            return of(&self.filled.borrow().1);
+            return self.at_dialed(&core.modes().dials, mode);
         }
         #[cfg(not(exact_dials))]
         let _ = core;
-        of(&self.looks)
+        let looks = &self.looks;
+        looks.get(usize::from(mode)).or(looks.first()).copied()
     }
 
     #[cfg(exact_dials)]
-    fn fill(&self, dials: &[u64]) {
-        let mut filled = self.filled.borrow_mut();
-        if *filled.0 == *dials {
-            return;
+    fn at_dialed(&self, dials: &[u64], mode: u8) -> Option<Look> {
+        let of = |looks: &[Look]| looks.get(usize::from(mode)).or(looks.first()).copied();
+        #[cfg(exact_core_no_std)]
+        {
+            self.fill(dials);
+            of(&self.filled.borrow().1)
         }
+        #[cfg(not(exact_core_no_std))]
+        {
+            {
+                let filled = self.filled.read().unwrap();
+                if *filled.0 == *dials {
+                    return of(&filled.1);
+                }
+            }
+            let mut filled = self.filled.write().unwrap();
+            if *filled.0 != *dials {
+                *filled = (dials.into(), self.compute_dialed(dials));
+            }
+            of(&filled.1)
+        }
+    }
+
+    #[cfg(exact_dials)]
+    fn compute_dialed(&self, dials: &[u64]) -> Box<[Look]> {
         let mut looks = self.looks.clone();
         for (mode, look) in looks.iter_mut().enumerate() {
             for (id, moded) in &self.dialed {
@@ -193,7 +214,26 @@ impl Held {
                 }
             }
         }
-        *filled = (dials.into(), looks);
+        looks
+    }
+
+    #[cfg(exact_dials)]
+    #[cfg(any(exact_core_no_std, test))]
+    fn fill(&self, dials: &[u64]) {
+        #[cfg(exact_core_no_std)]
+        let mut filled = self.filled.borrow_mut();
+        #[cfg(not(exact_core_no_std))]
+        {
+            if *self.filled.read().unwrap().0 == *dials {
+                return;
+            }
+        }
+        #[cfg(not(exact_core_no_std))]
+        let mut filled = self.filled.write().unwrap();
+        if *filled.0 == *dials {
+            return;
+        }
+        *filled = (dials.into(), self.compute_dialed(dials));
     }
 }
 
@@ -434,13 +474,56 @@ mod tests {
         let held = looks.by_node.values().next().unwrap();
         let filled = |hue: f64| {
             held.fill(&[hue.to_bits()]);
+            #[cfg(exact_core_no_std)]
             let filled = held.filled.borrow();
+            #[cfg(not(exact_core_no_std))]
+            let filled = held.filled.read().unwrap();
             (filled.1.as_ptr(), filled.1[0].background)
         };
         let first = filled(295.);
         assert_eq!(filled(295.), first);
         let next = filled(120.);
         assert!(next.0 != first.0 && next.1 != first.1);
+    }
+
+    /// Concurrent sessions reading distinct dial hues from a shared `Held` never observe
+    /// each other's colour (no fill-then-read lock gap).
+    #[cfg(all(exact_dials, not(exact_core_no_std)))]
+    #[test]
+    fn concurrent_dial_reads_never_return_another_threads_colour() {
+        let design = "forma dials\n\ndials\n  hue: number = 295  in 0..360  step=1  runtime\n\ntheme\n  surface.bar = oklch(0.6 0.1 hue)\n";
+        let source = r#"component App:
+  action pick:
+    setDial("hue", 120)
+  view:
+    column:
+      :hover:
+        background-color="surface.bar"
+      button "120" press=pick
+"#;
+        let p = crate::dials::tests::compile(design, source);
+        let looks = Looks::new(&p, crate::tests::DYNAMIC.styles.unwrap().parse, 1).unwrap();
+        let held = looks.by_node.values().next().unwrap();
+        let hue_a = 295.0f64.to_bits();
+        let hue_b = 120.0f64.to_bits();
+        let want_a = held.at_dialed(&[hue_a], 0).unwrap().background;
+        let want_b = held.at_dialed(&[hue_b], 0).unwrap().background;
+        assert_ne!(want_a, want_b);
+
+        std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                for _ in 0..100_000 {
+                    assert_eq!(held.at_dialed(&[hue_a], 0).unwrap().background, want_a);
+                }
+            });
+            let t2 = s.spawn(|| {
+                for _ in 0..100_000 {
+                    assert_eq!(held.at_dialed(&[hue_b], 0).unwrap().background, want_b);
+                }
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
     }
 
     #[test]

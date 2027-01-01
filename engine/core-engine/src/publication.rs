@@ -21,6 +21,8 @@ mod structure;
 mod typeset;
 mod update;
 pub(crate) mod visibility;
+#[cfg(all(feature = "development", not(exact_core_no_std)))]
+pub(super) use sites::SitesTemplate;
 pub(super) use sites::{binds_href, Sites};
 
 impl<const SELECT: u32> Sites<SELECT> {

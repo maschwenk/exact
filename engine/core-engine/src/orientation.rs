@@ -105,6 +105,20 @@ impl Holders {
         }
     }
 
+    #[cfg(all(feature = "development", not(exact_core_no_std)))]
+    pub(super) fn from_bound(bound: bool) -> Self {
+        Self {
+            bound,
+            base: ALL,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(all(feature = "development", not(exact_core_no_std)))]
+    pub(super) fn is_bound(&self) -> bool {
+        self.bound
+    }
+
     pub(super) fn open(&mut self) {
         let incarnation = self.state.incarnation + 1;
         *self = Self {

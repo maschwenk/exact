@@ -84,6 +84,19 @@ impl<const COLUMN: u16> Requests<COLUMN> {
         }
     }
 
+    #[cfg(all(feature = "development", not(exact_core_no_std)))]
+    pub fn from_bound(bound: bool) -> Self {
+        Self {
+            bound,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(all(feature = "development", not(exact_core_no_std)))]
+    pub fn is_bound(&self) -> bool {
+        self.bound
+    }
+
     pub fn state(&self) -> Wakelock {
         self.state
     }

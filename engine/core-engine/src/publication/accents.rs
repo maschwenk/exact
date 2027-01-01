@@ -18,6 +18,30 @@ pub(crate) struct Accents {
     shown: Cell<BTreeMap<u32, SlotId>>,
 }
 
+#[cfg(all(feature = "development", not(exact_core_no_std)))]
+pub(crate) struct AccentsTemplate {
+    pairs: AccentPairs,
+    scopes: alloc::sync::Arc<[u32]>,
+}
+
+#[cfg(all(feature = "development", not(exact_core_no_std)))]
+impl Accents {
+    pub(crate) fn to_template(&self) -> AccentsTemplate {
+        AccentsTemplate {
+            pairs: self.pairs,
+            scopes: alloc::sync::Arc::from(&*self.scopes),
+        }
+    }
+
+    pub(crate) fn from_template(tmpl: &AccentsTemplate) -> Self {
+        Self {
+            pairs: tmpl.pairs,
+            scopes: tmpl.scopes.as_ref().into(),
+            shown: Cell::default(),
+        }
+    }
+}
+
 /// A row with pairs in the place of its roles.
 pub(crate) struct Accented {
     pub(crate) row: TextNode,

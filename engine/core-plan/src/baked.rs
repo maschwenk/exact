@@ -24,6 +24,8 @@ pub(crate) struct Mounted {
     #[cfg(exact_fixed_boxes)]
     fixed: bool,
     pub(crate) paint: Option<crate::paint::PaintRows>,
+    #[cfg(not(exact_core_no_std))]
+    paint_pool: Option<alloc::sync::Arc<crate::state::BootCache>>,
     sheet_headers: Option<Box<SheetHeaders>>,
     pub(crate) values: Option<Box<dyn Baked>>,
     pub(crate) dynamic: Option<(
@@ -32,6 +34,18 @@ pub(crate) struct Mounted {
         bool,
         Option<crate::StyleColumn>,
     )>,
+}
+
+#[cfg(not(exact_core_no_std))]
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let (Some(pool), Some(paint)) = (self.paint_pool.take(), self.paint.take()) {
+            pool.return_paint_rows(paint);
+        }
+    }
 }
 pub(crate) trait Operands {
     fn sheet_headers(&self) -> Option<&SheetHeaders>;
@@ -183,24 +197,113 @@ impl Baked for Mounted {
             .regional_choice(&self.plan, declaration, ordinal, value)
     }
 }
+#[cfg(not(exact_core_no_std))]
+struct SharedBaked(alloc::sync::Arc<dyn Baked + Send + Sync>);
+
+#[cfg(not(exact_core_no_std))]
+impl Baked for SharedBaked {
+    fn contains_fixed(&self, declaration: u32) -> bool {
+        self.0.contains_fixed(declaration)
+    }
+    fn get(
+        &self,
+        declaration: Option<u32>,
+        property: StylePropId,
+        written: bool,
+        value: Literal<'_>,
+    ) -> Option<StyleValue> {
+        self.0.get(declaration, property, written, value)
+    }
+    fn clears(
+        &self,
+        declaration: Option<u32>,
+        property: StylePropId,
+        written: bool,
+        value: Literal<'_>,
+    ) -> bool {
+        self.0.clears(declaration, property, written, value)
+    }
+    fn paint(&self, declaration: u32, ordinal: u16, value: Literal<'_>) -> Option<u32> {
+        self.0.paint(declaration, ordinal, value)
+    }
+}
+
 #[inline(never)]
 pub(crate) fn mount_operands(
     p: &PlanRef,
     links: Links,
     stateful: bool,
 ) -> Option<Box<dyn Operands>> {
+    mount_operands_with_baked(
+        p,
+        links,
+        stateful,
+        #[cfg(not(exact_core_no_std))]
+        None,
+        |unit| {
+            unit.baked
+                .and_then(|prepare| prepare(p, links))
+                .map(|b| b as Box<dyn Baked>)
+        },
+    )
+}
+
+#[cfg(not(exact_core_no_std))]
+#[inline(never)]
+pub(crate) fn mount_operands_cached(
+    p: &PlanRef,
+    links: Links,
+    stateful: bool,
+    paint_pool: Option<alloc::sync::Arc<crate::state::BootCache>>,
+    baked_cache: &std::sync::OnceLock<Option<alloc::sync::Arc<dyn Baked + Send + Sync>>>,
+) -> Option<Box<dyn Operands>> {
+    mount_operands_with_baked(p, links, stateful, paint_pool, |unit| {
+        let cached = baked_cache.get_or_init(|| {
+            unit.baked
+                .and_then(|prepare| prepare(p, links))
+                .map(alloc::sync::Arc::from)
+        });
+        cached
+            .as_ref()
+            .map(|arc| Box::new(SharedBaked(arc.clone())) as Box<dyn Baked>)
+    })
+}
+
+fn mount_operands_with_baked(
+    p: &PlanRef,
+    links: Links,
+    stateful: bool,
+    #[cfg(not(exact_core_no_std))] paint_pool: Option<alloc::sync::Arc<crate::state::BootCache>>,
+    get_baked: impl FnOnce(&crate::StyleUnit) -> Option<Box<dyn Baked>>,
+) -> Option<Box<dyn Operands>> {
     let unit = links.styles?;
+    #[cfg(not(exact_core_no_std))]
+    let pooled = paint_pool.as_ref().and_then(|pool| pool.take_paint_rows());
+    #[cfg(not(exact_core_no_std))]
+    let paint = match pooled {
+        Some(paint) => Some(paint),
+        None => {
+            #[allow(unused_mut)]
+            let mut paint = unit
+                .paint
+                .and_then(|paint| (paint.prepare)(p, unit.parse, unit.metric, links.style_column));
+            #[cfg(exact_accent_roles)]
+            if let Some(paint) = &mut paint {
+                paint.accent = crate::theme::accent_name(&links, p);
+            }
+            paint
+        }
+    };
+    #[cfg(exact_core_no_std)]
     #[allow(unused_mut)]
     let mut paint = unit
         .paint
         .and_then(|paint| (paint.prepare)(p, unit.parse, unit.metric, links.style_column));
-    #[cfg(exact_accent_roles)]
+    #[cfg(all(exact_core_no_std, exact_accent_roles))]
     if let Some(paint) = &mut paint {
         paint.accent = crate::theme::accent_name(&links, p);
     }
-    let values = stateful
-        .then(|| unit.baked.and_then(|prepare| prepare(p, links)))
-        .flatten();
+    let values = stateful.then(|| get_baked(unit)).flatten();
     let dynamic = stateful
         .then(|| links.regions.and_then(|r| (r.interval)(p)))
         .filter(|span| !p.arms.is_empty() || span.is_some())
@@ -217,6 +320,8 @@ pub(crate) fn mount_operands(
             #[cfg(exact_fixed_boxes)]
             fixed,
             sheet_headers,
+            #[cfg(not(exact_core_no_std))]
+            paint_pool: paint_pool.filter(|_| paint.is_some()),
             paint,
             values,
             dynamic,
@@ -224,7 +329,7 @@ pub(crate) fn mount_operands(
     })
 }
 
-pub type Prepare = fn(&Plan, Links) -> Option<Box<dyn Baked>>;
+pub type Prepare = fn(&Plan, Links) -> Option<Box<dyn Baked + Send + Sync>>;
 
 #[derive(Default)]
 struct Values {
@@ -385,18 +490,21 @@ impl Values {
     }
 }
 
-pub fn prepare(p: &Plan, links: Links) -> Option<Box<dyn Baked>> {
+pub fn prepare(p: &Plan, links: Links) -> Option<Box<dyn Baked + Send + Sync>> {
     prepare_with::<0>(p, links)
 }
 
 /// [`prepare`] for a product whose plan has a guard that makes a call of the admission
 /// table's `guards` block ([`crate::guard_calls`]).
-pub fn prepare_guarded(p: &Plan, links: Links) -> Option<Box<dyn Baked>> {
+pub fn prepare_guarded(p: &Plan, links: Links) -> Option<Box<dyn Baked + Send + Sync>> {
     prepare_with::<{ crate::GUARD_CALLS }>(p, links)
 }
 
 /// Prepare mounted values with the same guard and display proofs as the binder.
-pub fn prepare_with<const SELECT: u32>(p: &Plan, links: Links) -> Option<Box<dyn Baked>> {
+pub fn prepare_with<const SELECT: u32>(
+    p: &Plan,
+    links: Links,
+) -> Option<Box<dyn Baked + Send + Sync>> {
     let mut table = Values::default();
     let (slots, slot_of) = p.bindings.fact_slots();
     let mut seen = alloc::vec![0u8; slots];

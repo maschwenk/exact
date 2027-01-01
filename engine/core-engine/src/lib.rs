@@ -36,6 +36,12 @@ mod covered;
 mod data;
 #[cfg(all(exact_native, any(exact_page_keyframes, not(target_os = "android"))))]
 mod page_motion;
+#[cfg(all(feature = "development", not(exact_core_no_std)))]
+mod prepared;
+#[cfg(all(feature = "development", not(exact_core_no_std)))]
+pub use prepared::ForkReuse;
+#[cfg(all(feature = "development", not(exact_core_no_std)))]
+use prepared::PreparedShell;
 #[cfg(exact_visible_visits)]
 mod presented;
 #[cfg(any(
@@ -402,6 +408,8 @@ pub struct CoreEngine<
     session: Option<Session<DATA, SELECT>>,
     #[cfg(exact_list_text)]
     held_rows: Option<exact_core_plan::HeldRows>,
+    #[cfg(not(exact_core_no_std))]
+    region_reuse: Option<alloc::rc::Rc<exact_core_plan::RegionReuse>>,
     /// This window's handle on the store its app shares.
     #[cfg(all(
         not(exact_core_no_std),
@@ -793,7 +801,11 @@ impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
         routing::link::<ROUTES>(&mut links);
         Self::with_admission(|| admit(shared, links), id, host)
     }
+}
 
+impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
+    CoreEngine<DATA, EDITS, ROUTES, SELECT>
+{
     /// Open an engine for a plan and links that were admitted before.
     pub fn with_admission(
         admit: impl FnOnce() -> Result<Admitted<DATA, SELECT>, String>,
@@ -864,6 +876,8 @@ impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
             session: None,
             #[cfg(exact_list_text)]
             held_rows: None,
+            #[cfg(not(exact_core_no_std))]
+            region_reuse: None,
             #[cfg(all(
                 not(exact_core_no_std),
                 any(not(exact_core_product), exact_shared_settings)
@@ -1256,7 +1270,8 @@ impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
             detail: detail.into(),
             fix: "check the device date and time zone and reopen",
         })?;
-        let opened = self.admitted.boot_with_kept(
+        #[cfg(not(exact_core_no_std))]
+        let opened = self.admitted.boot_with_kept_reusing(
             inputs,
             self.window.viewport,
             &canonical,
@@ -1265,6 +1280,24 @@ impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
             split_geom,
             {
                 // The session that closed took its sequence with it.
+                #[cfg(exact_engine_development)]
+                if let Some(facts) = &mut self.host.facts {
+                    facts.transport = None;
+                }
+                self.host.facts.as_deref().cloned()
+            },
+            kept_seed,
+            self.region_reuse.as_ref(),
+        );
+        #[cfg(exact_core_no_std)]
+        let opened = self.admitted.boot_with_kept(
+            inputs,
+            self.window.viewport,
+            &canonical,
+            boot_now,
+            launch_rooted,
+            split_geom,
+            {
                 #[cfg(exact_engine_development)]
                 if let Some(facts) = &mut self.host.facts {
                     facts.transport = None;

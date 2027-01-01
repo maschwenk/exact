@@ -31,6 +31,22 @@ impl Window {
             })
         })
     }
+
+    #[cfg(all(feature = "development", not(exact_core_no_std)))]
+    pub fn flags(&self) -> (bool, bool) {
+        (self.capture.is_bound(), self.brightness.is_bound())
+    }
+
+    #[cfg(all(feature = "development", not(exact_core_no_std)))]
+    pub fn from_flags(flags: Option<(bool, bool)>) -> Option<Box<Self>> {
+        flags.map(|(capture, brightness)| {
+            Box::new(Self {
+                capture: Requests::from_bound(capture),
+                brightness: Requests::from_bound(brightness),
+                level: None,
+            })
+        })
+    }
 }
 
 /// `screencapture="none"` in the last revision.

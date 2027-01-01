@@ -50,20 +50,35 @@ fn written(key: &str) -> String {
     }
 }
 
+fn with_places_in(
+    directory: &Path,
+    mut text: String,
+    at: impl Iterator<Item = (String, usize)>,
+) -> String {
+    let places: BTreeSet<_> = at
+        .map(|(file, line)| (display_file_in(directory, Path::new(&file)), line))
+        .collect();
+    for (i, (file, line)) in places.iter().enumerate() {
+        text += if i == 0 { " (" } else { ", " };
+        text += &format!("{file}:{line}");
+    }
+    if !places.is_empty() {
+        text.push(')');
+    }
+    text
+}
+
 impl DevState {
     /// The text, then each file and line.
-    fn with_places(&self, mut text: String, at: impl Iterator<Item = (String, usize)>) -> String {
-        let places: BTreeSet<_> = at
-            .map(|(file, line)| (self.display_file(Path::new(&file)), line))
-            .collect();
-        for (i, (file, line)) in places.iter().enumerate() {
-            text += if i == 0 { " (" } else { ", " };
-            text += &format!("{file}:{line}");
-        }
-        if !places.is_empty() {
-            text.push(')');
-        }
-        text
+    fn with_places(&self, text: String, at: impl Iterator<Item = (String, usize)>) -> String {
+        with_places_in(&self.directory, text, at)
+    }
+}
+
+impl Compiled {
+    /// The text, then each file and line.
+    fn with_places(&self, text: String, at: impl Iterator<Item = (String, usize)>) -> String {
+        with_places_in(&self.directory, text, at)
     }
 }
 
@@ -118,7 +133,7 @@ impl Compiled {
             let ranges = self.map.admission_ranges(&self.plan, &sites);
             let places = ranges.into_iter().map(|at| (at.file, at.line));
             let call = format!("the call to `{name}` from `{package}`");
-            let text = self.dev.with_places(call, places);
+            let text = self.with_places(call, places);
             (CALLS.to_owned(), BTreeSet::new(), text)
         });
         let named = missing.into_keys().flat_map(|key| {
@@ -141,7 +156,7 @@ impl Compiled {
                 ranges = self.map.admission_key_ranges(&self.plan, host, &key);
             }
             let places = ranges.into_iter().map(|at| (at.file, at.line));
-            let text = self.dev.with_places(written(&name), places);
+            let text = self.with_places(written(&name), places);
             let nodes = self.declarations(&key, &sites);
             (key, nodes, text)
         });

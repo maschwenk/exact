@@ -18,7 +18,7 @@ pub fn parse(_: &Plan, binding: &BindingsRow, value: &Value) -> Option<Declarati
 }
 
 /// A product without its own table can read a mounted literal directly.
-pub fn mounted(_: &Plan, _: Links) -> Option<Box<dyn Baked>> {
+pub fn mounted(_: &Plan, _: Links) -> Option<Box<dyn Baked + Send + Sync>> {
     Some(Box::new(Lengths))
 }
 

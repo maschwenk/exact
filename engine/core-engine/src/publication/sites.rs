@@ -34,7 +34,10 @@ struct DrawingLimits {
 }
 
 pub(crate) struct Sites<const SELECT: u32> {
-    // Authored rows never grow. A boxed slice saves the word that `concentric` needs.
+    // Authored rows never grow. Share across forks on std hosts via Arc.
+    #[cfg(not(exact_core_no_std))]
+    pub(super) authored: alloc::sync::Arc<[(Kind, Site)]>,
+    #[cfg(exact_core_no_std)]
     pub(super) authored: Box<[(Kind, Site)]>,
     pub(super) clips: Option<&'static exact_core_plan::ClipUnit>,
     /// What `next_limit` says of each shape left blank because its data is over a limit.
@@ -49,7 +52,9 @@ pub(crate) struct Sites<const SELECT: u32> {
     pub(crate) atoms: alloc::rc::Rc<crate::carried::atoms::Reader>,
     #[cfg(exact_native)]
     pub(crate) native: Option<&'static exact_core_plan::native_tables::NativeTables>,
-    #[cfg(exact_native)]
+    #[cfg(all(exact_native, not(exact_core_no_std)))]
+    pub(crate) presentation: alloc::sync::Arc<exact_core_plan::presentation::Policies>,
+    #[cfg(all(exact_native, exact_core_no_std))]
     pub(crate) presentation: exact_core_plan::presentation::Policies,
     #[cfg(not(exact_lazy_keys))]
     pub roots: Vec<SlotId>,
@@ -65,7 +70,9 @@ pub(crate) struct Sites<const SELECT: u32> {
     pub(crate) stacking_written: crate::stacking::Written,
     pub(crate) plan: exact_core_plan::PlanRef,
     pub(crate) keyboard_policy: core::cell::OnceCell<Option<KeyboardPolicy>>,
-    #[cfg(feature = "development")]
+    #[cfg(all(feature = "development", not(exact_core_no_std)))]
+    pub(super) unsupported_colours: alloc::sync::Arc<[(u32, &'static str, String)]>,
+    #[cfg(all(feature = "development", exact_core_no_std))]
     pub(super) unsupported_colours: Vec<(u32, &'static str, String)>,
     pub back_guards: bool,
     bars: Bars,
@@ -75,10 +82,22 @@ pub(crate) struct Sites<const SELECT: u32> {
     pub(crate) uikit: bool,
     #[cfg(exact_dynamic_slider_text)]
     pub(super) slider_text: bool,
-    #[cfg(any(
-        exact_hover_look,
-        exact_focus_look,
-        not(any(target_os = "android", target_os = "ios", exact_no_scene_colours))
+    #[cfg(all(
+        not(exact_core_no_std),
+        any(
+            exact_hover_look,
+            exact_focus_look,
+            not(any(target_os = "android", target_os = "ios", exact_no_scene_colours))
+        )
+    ))]
+    pub(super) hovers: Option<alloc::sync::Arc<exact_core_plan::paint::hover::StateLooks>>,
+    #[cfg(all(
+        exact_core_no_std,
+        any(
+            exact_hover_look,
+            exact_focus_look,
+            not(any(target_os = "android", target_os = "ios", exact_no_scene_colours))
+        )
     ))]
     pub(super) hovers: Option<Box<exact_core_plan::paint::hover::StateLooks>>,
     #[cfg(exact_canvas_images)]
@@ -97,7 +116,9 @@ pub(crate) struct Sites<const SELECT: u32> {
     pub submit: bool,
     #[cfg(exact_native)]
     pub field_policy: bool,
-    #[cfg(exact_native)]
+    #[cfg(all(exact_native, not(exact_core_no_std)))]
+    pub selectable_paragraphs: Option<alloc::sync::Arc<Vec<u32>>>,
+    #[cfg(all(exact_native, exact_core_no_std))]
     pub selectable_paragraphs: Option<Box<Vec<u32>>>,
     #[cfg(not(exact_core_no_std))]
     pub focus_bubbles: bool,
@@ -107,7 +128,17 @@ pub(crate) struct Sites<const SELECT: u32> {
     pub key_capture: bool,
     #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
     pub key_release: bool,
-    #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
+    #[cfg(all(
+        exact_native,
+        any(exact_host_appkit, exact_key_routes),
+        not(exact_core_no_std)
+    ))]
+    pub bubbling_keys: alloc::sync::Arc<alloc::collections::BTreeSet<exact_plan::ActionsId>>,
+    #[cfg(all(
+        exact_native,
+        any(exact_host_appkit, exact_key_routes),
+        exact_core_no_std
+    ))]
     pub bubbling_keys: alloc::collections::BTreeSet<exact_plan::ActionsId>,
     #[cfg(exact_lazy_keys)]
     pub key_rules: core::cell::OnceCell<Box<BTreeSet<exact_plan::ActionsId>>>,
@@ -336,12 +367,23 @@ impl<const SELECT: u32> Sites<SELECT> {
             atoms: crate::carried::atoms::Reader::new(links.columns),
             #[cfg(exact_native)]
             native: links.native,
-            #[cfg(exact_native)]
+            #[cfg(all(exact_native, not(exact_core_no_std)))]
+            presentation: alloc::sync::Arc::new(
+                links
+                    .native
+                    .and_then(|n| n.presentation)
+                    .map(|resolve| resolve(plan, links.styles.map(|s| s.parse)))
+                    .unwrap_or_default(),
+            ),
+            #[cfg(all(exact_native, exact_core_no_std))]
             presentation: links
                 .native
                 .and_then(|n| n.presentation)
                 .map(|resolve| resolve(plan, links.styles.map(|s| s.parse)))
                 .unwrap_or_default(),
+            #[cfg(not(exact_core_no_std))]
+            authored: alloc::sync::Arc::from(authored.into_boxed_slice()),
+            #[cfg(exact_core_no_std)]
             authored: authored.into_boxed_slice(),
             visibility,
             #[cfg(exact_lazy_keys)]
@@ -356,7 +398,11 @@ impl<const SELECT: u32> Sites<SELECT> {
             stacking_written: Default::default(),
             plan: shared.clone(),
             keyboard_policy: Default::default(),
-            #[cfg(feature = "development")]
+            #[cfg(all(feature = "development", not(exact_core_no_std)))]
+            unsupported_colours: alloc::sync::Arc::from(
+                crate::border::unsupported_colours(plan).into_boxed_slice(),
+            ),
+            #[cfg(all(feature = "development", exact_core_no_std))]
             unsupported_colours: crate::border::unsupported_colours(plan),
             back_guards: false,
             #[cfg(any(exact_core_product, exact_core_no_std))]
@@ -379,10 +425,25 @@ impl<const SELECT: u32> Sites<SELECT> {
             slider_text: (cfg!(exact_slider_text) || uikit)
                 && exact_core_plan::needs_slider_text(plan)
                 || (cfg!(exact_own_spinbutton) || uikit) && exact_core_plan::own_spinbutton(plan),
-            #[cfg(any(
-                exact_hover_look,
-                exact_focus_look,
-                not(any(target_os = "android", target_os = "ios", exact_no_scene_colours))
+            #[cfg(all(
+                not(exact_core_no_std),
+                any(
+                    exact_hover_look,
+                    exact_focus_look,
+                    not(any(target_os = "android", target_os = "ios", exact_no_scene_colours))
+                )
+            ))]
+            hovers: links
+                .styles
+                .and_then(|s| exact_core_plan::paint::hover::StateLooks::new(plan, s.parse))
+                .map(alloc::sync::Arc::new),
+            #[cfg(all(
+                exact_core_no_std,
+                any(
+                    exact_hover_look,
+                    exact_focus_look,
+                    not(any(target_os = "android", target_os = "ios", exact_no_scene_colours))
+                )
             ))]
             hovers: links
                 .styles
@@ -404,7 +465,20 @@ impl<const SELECT: u32> Sites<SELECT> {
             dialogs,
             #[cfg(exact_native)]
             submit: false,
-            #[cfg(exact_native)]
+            #[cfg(all(exact_native, not(exact_core_no_std)))]
+            selectable_paragraphs: links.publishes_selectable_text::<SELECT>(plan, _uses).then(
+                || {
+                    alloc::sync::Arc::new(
+                        exact_core_plan::paragraph_readers::<SELECT>(
+                            plan,
+                            exact_core_plan::AdmissionHost::CURRENT,
+                        )
+                        .map(|id| id.0)
+                        .collect(),
+                    )
+                },
+            ),
+            #[cfg(all(exact_native, exact_core_no_std))]
             selectable_paragraphs: links.publishes_selectable_text::<SELECT>(plan, _uses).then(
                 || {
                     Box::new(
@@ -430,7 +504,17 @@ impl<const SELECT: u32> Sites<SELECT> {
             key_capture: _uses.contains_key("handlers.event.keycapture"),
             #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
             key_release: _uses.contains_key("handlers.event.keyup"),
-            #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
+            #[cfg(all(
+                exact_native,
+                any(exact_host_appkit, exact_key_routes),
+                not(exact_core_no_std)
+            ))]
+            bubbling_keys: alloc::sync::Arc::new(exact_core_plan::bubbling_keys(plan)),
+            #[cfg(all(
+                exact_native,
+                any(exact_host_appkit, exact_key_routes),
+                exact_core_no_std
+            ))]
             bubbling_keys: exact_core_plan::bubbling_keys(plan),
             #[cfg(exact_lazy_keys)]
             key_rules: Default::default(),
@@ -566,5 +650,246 @@ impl<const SELECT: u32> Sites<SELECT> {
     pub(crate) fn site(&self, core: &exact_core::CoreSession, id: SlotId) -> Option<(Kind, Site)> {
         self.authored(id)
             .or_else(|| self.repeated_site(core.declaration(id)?))
+    }
+}
+
+/// Thread-safe, Arc-backed immutable snapshot of a [`Sites`] instance built for one
+/// `(Plan, Counts, Links)` tuple so repeated verification forks skip re-scanning all authored
+/// elements and style tables.
+#[cfg(all(feature = "development", not(exact_core_no_std)))]
+pub(crate) struct SitesTemplate<const SELECT: u32> {
+    authored: alloc::sync::Arc<[(Kind, Site)]>,
+    clips: Option<&'static exact_core_plan::ClipUnit>,
+    columns: Option<&'static exact_core_plan::ColumnLink>,
+    #[cfg(exact_native)]
+    native: Option<&'static exact_core_plan::native_tables::NativeTables>,
+    #[cfg(exact_native)]
+    presentation: alloc::sync::Arc<exact_core_plan::presentation::Policies>,
+    roots: alloc::sync::Arc<[SlotId]>,
+    root_font: bool,
+    visibility: bool,
+    stacking: bool,
+    #[cfg(exact_fixed_boxes)]
+    fixed: bool,
+    plan: exact_core_plan::PlanRef,
+    #[cfg(feature = "development")]
+    unsupported_colours: alloc::sync::Arc<[(u32, &'static str, String)]>,
+    bars: Bars,
+    #[cfg(all(exact_native, exact_bottom_bar))]
+    bottom_bar: bool,
+    uikit: bool,
+    #[cfg(exact_dynamic_slider_text)]
+    slider_text: bool,
+    #[cfg(any(
+        exact_hover_look,
+        exact_focus_look,
+        not(any(target_os = "android", target_os = "ios", exact_no_scene_colours))
+    ))]
+    hovers: Option<alloc::sync::Arc<exact_core_plan::paint::hover::StateLooks>>,
+    #[cfg(exact_native)]
+    navigation: bool,
+    #[cfg(all(exact_native, exact_host_appkit))]
+    history_policy: bool,
+    #[cfg(exact_native)]
+    dialogs: bool,
+    #[cfg(exact_native)]
+    modal_back: bool,
+    #[cfg(all(exact_native, exact_invokers))]
+    invokers: bool,
+    #[cfg(exact_native)]
+    field_policy: bool,
+    #[cfg(exact_native)]
+    selectable_paragraphs: Option<alloc::sync::Arc<Vec<u32>>>,
+    focus_bubbles: bool,
+    #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
+    key_capture: bool,
+    #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
+    key_release: bool,
+    #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
+    bubbling_keys: alloc::sync::Arc<alloc::collections::BTreeSet<exact_plan::ActionsId>>,
+    #[cfg(all(exact_native, any(exact_host_appkit, exact_pointer_events)))]
+    pointer: Option<crate::carried::PointerListeners>,
+    #[cfg(exact_native)]
+    moves: Option<u16>,
+    #[cfg(exact_accent_roles)]
+    accents: Option<accents::AccentsTemplate>,
+    #[cfg(exact_native)]
+    snap: bool,
+    #[cfg(exact_native)]
+    reorder: bool,
+    #[cfg(exact_native)]
+    refresh: bool,
+}
+
+#[cfg(all(feature = "development", not(exact_core_no_std)))]
+impl<const SELECT: u32> Sites<SELECT> {
+    pub(crate) fn into_template(self) -> SitesTemplate<SELECT> {
+        SitesTemplate {
+            authored: self.authored,
+            clips: self.clips,
+            columns: self.columns,
+            #[cfg(exact_native)]
+            native: self.native,
+            #[cfg(exact_native)]
+            presentation: self.presentation,
+            roots: alloc::sync::Arc::from(self.roots.as_ref()),
+            root_font: self.root_font,
+            visibility: self.visibility,
+            stacking: self.stacking,
+            #[cfg(exact_fixed_boxes)]
+            fixed: self.fixed,
+            plan: self.plan,
+            #[cfg(feature = "development")]
+            unsupported_colours: self.unsupported_colours,
+            bars: self.bars,
+            #[cfg(all(exact_native, exact_bottom_bar))]
+            bottom_bar: self.bottom_bar,
+            uikit: self.uikit,
+            #[cfg(exact_dynamic_slider_text)]
+            slider_text: self.slider_text,
+            #[cfg(any(
+                exact_hover_look,
+                exact_focus_look,
+                not(any(target_os = "android", target_os = "ios", exact_no_scene_colours))
+            ))]
+            hovers: self.hovers,
+            #[cfg(exact_native)]
+            navigation: self.navigation,
+            #[cfg(all(exact_native, exact_host_appkit))]
+            history_policy: self.history_policy,
+            #[cfg(exact_native)]
+            dialogs: self.dialogs,
+            #[cfg(exact_native)]
+            modal_back: self.modal_back,
+            #[cfg(all(exact_native, exact_invokers))]
+            invokers: self.invokers,
+            #[cfg(exact_native)]
+            field_policy: self.field_policy,
+            #[cfg(exact_native)]
+            selectable_paragraphs: self.selectable_paragraphs,
+            focus_bubbles: self.focus_bubbles,
+            #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
+            key_capture: self.key_capture,
+            #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
+            key_release: self.key_release,
+            #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
+            bubbling_keys: self.bubbling_keys,
+            #[cfg(all(exact_native, any(exact_host_appkit, exact_pointer_events)))]
+            pointer: self.pointer,
+            #[cfg(exact_native)]
+            moves: self.moves,
+            #[cfg(exact_accent_roles)]
+            accents: self.accents.as_deref().map(accents::Accents::to_template),
+            #[cfg(exact_native)]
+            snap: self.snap,
+            #[cfg(exact_native)]
+            reorder: self.reorder,
+            #[cfg(exact_native)]
+            refresh: self.refresh,
+        }
+    }
+
+    pub(crate) fn from_template(tmpl: &SitesTemplate<SELECT>) -> Self {
+        Self {
+            authored: tmpl.authored.clone(),
+            clips: tmpl.clips,
+            #[cfg(exact_drawing_limits)]
+            undrawn: Default::default(),
+            #[cfg(any(exact_host_appkit, all(target_os = "linux", not(exact_core_no_std))))]
+            repeated: Default::default(),
+            #[cfg(all(exact_native, not(any(exact_host_appkit, target_os = "linux"))))]
+            repeated: (!tmpl.plan.regions.is_empty()).then(Box::default),
+            columns: tmpl.columns,
+            #[cfg(exact_inline_atoms)]
+            atoms: crate::carried::atoms::Reader::new(tmpl.columns),
+            #[cfg(exact_native)]
+            native: tmpl.native,
+            #[cfg(exact_native)]
+            presentation: tmpl.presentation.clone(),
+            #[cfg(exact_lazy_keys)]
+            roots: tmpl.roots.as_ref().into(),
+            #[cfg(not(exact_lazy_keys))]
+            roots: tmpl.roots.to_vec(),
+            root_font: tmpl.root_font,
+            visibility: tmpl.visibility,
+            stacking: tmpl.stacking,
+            #[cfg(exact_fixed_boxes)]
+            fixed: tmpl.fixed,
+            stacking_written: Default::default(),
+            plan: tmpl.plan.clone(),
+            keyboard_policy: Default::default(),
+            #[cfg(feature = "development")]
+            unsupported_colours: tmpl.unsupported_colours.clone(),
+            back_guards: false,
+            bars: tmpl.bars,
+            #[cfg(all(exact_native, exact_bottom_bar))]
+            bottom_bar: tmpl.bottom_bar,
+            uikit: tmpl.uikit,
+            #[cfg(exact_dynamic_slider_text)]
+            slider_text: tmpl.slider_text,
+            #[cfg(any(
+                exact_hover_look,
+                exact_focus_look,
+                not(any(target_os = "android", target_os = "ios", exact_no_scene_colours))
+            ))]
+            hovers: tmpl.hovers.clone(),
+            #[cfg(exact_canvas_images)]
+            portable_symbols: false,
+            #[cfg(exact_native)]
+            navigation: tmpl.navigation,
+            #[cfg(all(exact_native, exact_host_appkit))]
+            history_policy: tmpl.history_policy,
+            #[cfg(exact_native)]
+            dialogs: tmpl.dialogs,
+            #[cfg(exact_native)]
+            modal_back: tmpl.modal_back,
+            #[cfg(all(exact_native, exact_invokers))]
+            invokers: tmpl.invokers,
+            #[cfg(exact_native)]
+            submit: false,
+            #[cfg(exact_native)]
+            field_policy: tmpl.field_policy,
+            #[cfg(exact_native)]
+            selectable_paragraphs: tmpl.selectable_paragraphs.clone(),
+            focus_bubbles: tmpl.focus_bubbles,
+            #[cfg(exact_native)]
+            hover: false,
+            #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
+            key_capture: tmpl.key_capture,
+            #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
+            key_release: tmpl.key_release,
+            #[cfg(all(exact_native, any(exact_host_appkit, exact_key_routes)))]
+            bubbling_keys: tmpl.bubbling_keys.clone(),
+            #[cfg(exact_lazy_keys)]
+            key_rules: Default::default(),
+            #[cfg(all(exact_native, any(exact_host_appkit, exact_pointer_events)))]
+            pointer: tmpl.pointer,
+            concentric: Default::default(),
+            #[cfg(exact_translate_math)]
+            offsets: Default::default(),
+            #[cfg(exact_native)]
+            moves: tmpl.moves,
+            #[cfg(exact_accent_roles)]
+            accents: tmpl
+                .accents
+                .as_ref()
+                .map(|a| Box::new(accents::Accents::from_template(a))),
+            #[cfg(exact_native)]
+            snap: tmpl.snap,
+            #[cfg(exact_native)]
+            reorder: tmpl.reorder,
+            #[cfg(exact_native)]
+            refresh: tmpl.refresh,
+            #[cfg(test)]
+            refuse_after_row: false,
+            #[cfg(test)]
+            rebuild_siblings: false,
+            #[cfg(test)]
+            copy_stacking: false,
+            #[cfg(test)]
+            repeated_reads: Default::default(),
+            #[cfg(test)]
+            defects: Defects::default(),
+        }
     }
 }
