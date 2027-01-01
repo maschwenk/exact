@@ -465,4 +465,111 @@ mod tests {
             (true, true)
         );
     }
+
+    #[test]
+    fn policy_module_defers_capture_past_first_call_and_caches_from_second() {
+        let mut b = PlanBuilder::new(0, 0);
+        let num = b.primitive(TypeKind::Number);
+        b.source("run", &[num], num);
+        let plan_bytes = b.finish().unwrap().encode();
+        let args = Value::list(vec![Value::Number(1.)]).to_bytes();
+        let target = ("t", Kind::OneShot);
+        let fetch_grant = ["net.fetch https://api.example.test".to_owned()];
+
+        // 1. Pure module WITH a net.fetch policy: call 1 skips template capture completely,
+        //    call 2 captures once and resets, and call 3+ reuses the template / transcript.
+        let pure_src = r#"
+            export function run(id: number) { return id + 10; }
+            export function __exactLocalPump() { return false; }
+        "#;
+        let pure_ibc = compile_module("policy_pure.ts", pure_src)
+            .unwrap()
+            .with_fetch_grants(&fetch_grant)
+            .bytes;
+        let mut pure_carrier =
+            HostlessCarrier::open(&plan_bytes, pure_ibc.clone(), Arc::new(NoHttp), None, None)
+                .unwrap();
+        assert_eq!(pure_carrier.reply(target, "run", &args), number_reply(11.));
+        assert_eq!(pure_carrier.app().engine().template_captures(), 0);
+        assert_eq!(pure_carrier.app().engine().template_resets(), 0);
+        assert_eq!(pure_carrier.app().engine().fresh_fallbacks(), 1);
+
+        assert_eq!(pure_carrier.reply(target, "run", &args), number_reply(11.));
+        assert_eq!(pure_carrier.app().engine().template_captures(), 1);
+        assert_eq!(pure_carrier.app().engine().template_resets(), 1);
+        assert_eq!(pure_carrier.app().engine().fresh_fallbacks(), 1);
+
+        assert_eq!(pure_carrier.reply(target, "run", &args), number_reply(11.));
+        assert_eq!(pure_carrier.app().engine().template_captures(), 1);
+        assert_eq!(pure_carrier.app().engine().template_resets(), 2);
+        assert_eq!(pure_carrier.app().engine().fresh_fallbacks(), 1);
+
+        // With TranscriptCache attached, call 1 does not blacklist the pure call key, call 2
+        // captures + records the transcript, and call 3 hits TranscriptCache without resetting.
+        let mut cached_pure = HostlessCarrier::open(
+            &plan_bytes,
+            pure_ibc,
+            Arc::new(NoHttp),
+            Some(Box::new(|_| unreachable!())),
+            None,
+        )
+        .unwrap()
+        .with_transcript_cache(Arc::new(TranscriptCache::default()));
+        assert_eq!(cached_pure.reply(target, "run", &args), number_reply(11.));
+        assert_eq!(cached_pure.app().engine().template_captures(), 0);
+        assert_eq!(cached_pure.app().engine().fresh_fallbacks(), 1);
+        assert_eq!(cached_pure.reply(target, "run", &args), number_reply(11.));
+        assert_eq!(cached_pure.app().engine().template_captures(), 1);
+        assert_eq!(cached_pure.app().engine().template_resets(), 1);
+        assert_eq!(cached_pure.reply(target, "run", &args), number_reply(11.));
+        assert_eq!(cached_pure.app().engine().template_resets(), 1);
+
+        // 2. RNG-loading module WITH a net.fetch policy and no shared VerifiedModuleCache:
+        //    calls 1..=3 pay zero template capture or eager verification overhead.
+        let rng_src = r#"
+            const probe = Math.random();
+            export function run(id: number) { return probe + id; }
+            export function __exactLocalPump() { return false; }
+        "#;
+        let rng_ibc = compile_module("policy_rng.ts", rng_src)
+            .unwrap()
+            .with_grants(StatelessGrants::CRYPTO_RANDOM)
+            .with_fetch_grants(&fetch_grant)
+            .bytes;
+        let mut rng_carrier =
+            HostlessCarrier::open(&plan_bytes, rng_ibc.clone(), Arc::new(NoHttp), None, None)
+                .unwrap();
+        let r1 = rng_carrier.reply(target, "run", &args);
+        let r2 = rng_carrier.reply(target, "run", &args);
+        let r3 = rng_carrier.reply(target, "run", &args);
+        assert_ne!(r1, r2);
+        assert_ne!(r2, r3);
+        assert_eq!(rng_carrier.app().engine().template_captures(), 0);
+        assert_eq!(rng_carrier.app().engine().fresh_fallbacks(), 3);
+        assert_eq!(
+            rng_carrier.app().engine().fresh_eval_prepared(),
+            (false, false)
+        );
+
+        // 3. Same RNG-loading policy module WITH an explicit VerifiedModuleCache (verifier):
+        //    call 1 runs plain fresh eval (0 captures, not prepared); call 2 prepares lazily.
+        let mut verify_rng =
+            HostlessCarrier::open(&plan_bytes, rng_ibc, Arc::new(NoHttp), None, None)
+                .unwrap()
+                .with_verified_module_cache(Arc::new(crate::VerifiedModuleCache::default()));
+        let _ = verify_rng.reply(target, "run", &args);
+        assert_eq!(verify_rng.app().engine().template_captures(), 0);
+        assert_eq!(verify_rng.app().engine().fresh_fallbacks(), 1);
+        assert_eq!(
+            verify_rng.app().engine().fresh_eval_prepared(),
+            (false, false)
+        );
+        let _ = verify_rng.reply(target, "run", &args);
+        assert_eq!(verify_rng.app().engine().template_captures(), 0);
+        assert_eq!(verify_rng.app().engine().fresh_fallbacks(), 2);
+        assert_eq!(
+            verify_rng.app().engine().fresh_eval_prepared(),
+            (true, true)
+        );
+    }
 }

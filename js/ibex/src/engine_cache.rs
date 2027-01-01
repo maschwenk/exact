@@ -56,6 +56,10 @@ pub(crate) struct FreshBaseTemplate {
 }
 
 pub(crate) enum CachedModule {
+    /// Policy-bearing module seen once via plain fresh evaluation so cold first-call latency
+    /// stays identical to a fresh VM load; on the second call, `prepare_turn_vm` attempts
+    /// `RealmTemplate` capture.
+    DeferredPolicy,
     Template {
         template: RealmTemplate,
         prelude_slots: Vec<CapSlot>,
@@ -183,14 +187,18 @@ impl IbexEngine {
     ) -> Result<JsValue, RuntimeFault> {
         let turn_rng = host_state.borrow().host_rng(grants.crypto_random);
         // Only prepare verified bytecode + reusable base template once a FreshEval module is
-        // actually evaluated a second time, keeping first-call latency untouched.
+        // repeatedly evaluated fresh, keeping early-call latency in shipped apps untouched.
+        // Callers with an explicit shared `VerifiedModuleCache` (hostless verification) prepare
+        // on call 2 (`evals >= 1`); standalone engines wait until call 5 (`evals >= 4`) so
+        // one-shot and short-lived bursts never pay full-module verification upfront.
+        let prepare_after = if self.verified_cache.is_some() { 1 } else { 4 };
         let need_prepare = matches!(
             self.cached.as_ref().map(|e| &e.module),
             Some(CachedModule::FreshEval {
                 verified: None,
                 base: None,
                 evals,
-            }) if *evals >= 1
+            }) if *evals >= prepare_after
         );
         if need_prepare {
             let verified_vm = match &self.verified_cache {

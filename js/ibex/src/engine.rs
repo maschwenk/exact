@@ -108,6 +108,7 @@ pub struct IbexEngine {
     template_captures: u64,
     last_used_template: bool,
     last_init_nondet: bool,
+    last_init_deferred: bool,
     last_export_nondet: bool,
     turn_external_start: Option<usize>,
     last_fuel_spent: u64,
@@ -150,6 +151,7 @@ impl IbexEngine {
             template_captures: 0,
             last_used_template: false,
             last_init_nondet: false,
+            last_init_deferred: false,
             last_export_nondet: false,
             turn_external_start: None,
             last_fuel_spent: 0,
@@ -394,10 +396,15 @@ impl IbexEngine {
         }
     }
 
-    /// `(init_nondet, export_nondet)` observed on the most recent `exec_rooted` turn:
-    /// whether module init or export execution touched entropy, clock, or policy capabilities.
-    pub(crate) fn last_call_purity(&self) -> (bool, bool) {
-        (self.last_init_nondet, self.last_export_nondet)
+    /// `(init_nondet, export_nondet, init_deferred)` observed on the most recent `exec_rooted`
+    /// turn: whether module init or export execution touched entropy, clock, or policy
+    /// capabilities, or deferred policy-module template capture on its first call.
+    pub(crate) fn last_call_purity(&self) -> (bool, bool, bool) {
+        (
+            self.last_init_nondet,
+            self.last_export_nondet,
+            self.last_init_deferred,
+        )
     }
 
     /// Fuel spent by the most recent call.
@@ -518,19 +525,17 @@ impl IbexEngine {
     fn ensure_module_cache(
         &mut self,
         module: ModuleRef<'_>,
-        verified: &VerifiedModule<'_>,
+        ibc: &[u8],
+        grants: StatelessGrants,
         ibc_range: std::ops::Range<usize>,
     ) -> Result<(), RuntimeFault> {
-        if self
-            .cached
-            .as_ref()
-            .is_some_and(|entry| module.matches(&entry.bytes))
-        {
+        if self.cached.as_ref().is_some_and(|entry| {
+            module.matches(&entry.bytes) && !matches!(entry.module, CachedModule::DeferredPolicy)
+        }) {
             return Ok(());
         }
         let mut init_vm = Vm::new(self.vm_config()).map_err(|e| self.map_vm_error(e, None))?;
         let init_counters = Arc::new(TurnCounters::default());
-        let grants = verified.grants;
         init_vm.set_runtime_profile(self.runtime_profile);
         init_vm.host_env_mut().rng =
             Some(host::probe_rng(grants.crypto_random, init_counters.clone()));
@@ -562,7 +567,7 @@ impl IbexEngine {
             prelude_slots.extend(intl_slots);
         }
         #[cfg(any(system_locale, system_display_names))]
-        crate::web_events::locale::install(&mut init_vm, verified.ibc)
+        crate::web_events::locale::install(&mut init_vm, ibc)
             .map_err(|e| self.map_vm_error(e, Some(&init_vm)))?;
         let turn_slot = if self.turn_host.is_some() {
             let slot =
@@ -587,7 +592,7 @@ impl IbexEngine {
             None
         };
         init_vm.set_deadline(self.deadline());
-        let init_res = init_vm.run_module(verified.ibc.to_vec());
+        let init_res = init_vm.run_module(ibc.to_vec());
         let is_containment = |err: &VmError, vm: &Vm| {
             matches!(err, VmError::OutOfMemory | VmError::BudgetExceeded)
                 || vm.budget_exhausted()
@@ -708,13 +713,19 @@ impl IbexEngine {
                     (
                         self.apply_grant_limit(entry.grants),
                         entry.ibc_range.clone(),
+                        matches!(entry.module, CachedModule::DeferredPolicy),
                     )
                 })
         } else {
             None
         };
-        let (grants, verified_ibc) = if let Some((grants, range)) = cached_verified {
-            (grants, &artifact.bytes[range])
+        let mut defer_policy_first_call = None;
+        let (grants, verified_ibc) = if let Some((grants, range, is_deferred)) = cached_verified {
+            let ibc = &artifact.bytes[range.clone()];
+            if is_deferred {
+                self.ensure_module_cache(module, ibc, grants, range)?;
+            }
+            (grants, ibc)
         } else {
             let mut verified = verified_module(&artifact.bytes)?;
             let keeps = self
@@ -727,12 +738,55 @@ impl IbexEngine {
             let ibc_start = verified.ibc.as_ptr() as usize - artifact.bytes.as_ptr() as usize;
             let ibc_range = ibc_start..ibc_start + verified.ibc.len();
             if can_cache {
-                self.ensure_module_cache(module, &verified, ibc_range)?;
+                if self.policy.is_some() {
+                    // Run call 1 of a policy-bearing module through the plain fresh path so cold
+                    // launch pays zero extra probe/capture work; call 2 promotes pure modules.
+                    self.cached = None;
+                    defer_policy_first_call = Some(ibc_range);
+                } else {
+                    self.ensure_module_cache(module, verified.ibc, verified.grants, ibc_range)?;
+                }
             }
             (verified.grants, verified.ibc)
         };
         let system_clock = matches!(self.clock, clock::Clock::System);
         let callbacks = prelude_callbacks(host_state.clone(), grants, move || system_clock);
+        if let Some(ibc_range) = defer_policy_first_call {
+            let entropy_before = self.counters.entropy_draws.load(Ordering::Relaxed);
+            let clock_before = self.counters.clock_reads.load(Ordering::Relaxed);
+            let policy_before = self.policy.as_ref().map_or(0, |p| p.policy_call_count());
+            let console_before = host_state.borrow().console_lines.len();
+            let result = self.evaluate_fresh(verified_ibc, grants, host_state.clone(), callbacks);
+            if result.is_ok() {
+                let init_touched_host = self.counters.entropy_draws.load(Ordering::Relaxed)
+                    > entropy_before
+                    || self.counters.clock_reads.load(Ordering::Relaxed) > clock_before
+                    || self
+                        .policy
+                        .as_ref()
+                        .is_some_and(|p| p.policy_call_count() > policy_before)
+                    || host_state.borrow().console_lines.len() > console_before;
+                let module_state = if init_touched_host {
+                    CachedModule::FreshEval {
+                        verified: None,
+                        base: None,
+                        evals: 1,
+                    }
+                } else {
+                    CachedModule::DeferredPolicy
+                };
+                self.cached = Some(CachedEntry {
+                    bytes: module.cache_key(),
+                    ibc_range,
+                    grants,
+                    module: module_state,
+                });
+            } else if artifact::requires_profile(&artifact.bytes) {
+                self.cached = None;
+                self.release_idle_vm();
+            }
+            return result;
+        }
         if let Some(CachedModule::Template {
             template,
             prelude_slots,
@@ -963,6 +1017,7 @@ impl IbexEngine {
         }
         self.last_pumps = 0;
         self.last_init_nondet = false;
+        self.last_init_deferred = false;
         self.last_export_nondet = true;
         self.counters.reset();
         let policy_before = self.policy.as_ref().map_or(0, |p| p.policy_call_count());
@@ -981,10 +1036,15 @@ impl IbexEngine {
         let init_entropy = self.counters.entropy_draws.load(Ordering::Relaxed);
         let init_clock = self.counters.clock_reads.load(Ordering::Relaxed);
         let init_policy = self.policy.as_ref().map_or(0, |p| p.policy_call_count());
-        self.last_init_nondet = !self.last_used_template
-            || init_entropy > 0
-            || init_clock > 0
-            || init_policy > policy_before;
+        let init_touched_host = init_entropy > 0 || init_clock > 0 || init_policy > policy_before;
+        self.last_init_deferred = !self.last_used_template
+            && !init_touched_host
+            && matches!(
+                self.cached.as_ref().map(|e| &e.module),
+                Some(CachedModule::DeferredPolicy)
+            );
+        self.last_init_nondet =
+            (!self.last_used_template && !self.last_init_deferred) || init_touched_host;
         let gate = self.open_gate(target, export, false);
         let reply = self.invoke(exports, export, args_source, signature, refuse_shape, turn);
         drop(gate);

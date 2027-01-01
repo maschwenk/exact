@@ -222,12 +222,12 @@ impl HostlessCarrier {
             res
         });
         let result = (self.carrier).invoke_immediate(target_opt, source, args, wrapped);
-        let (init_nondet, export_nondet) = self.carrier.engine.last_call_purity();
+        let (init_nondet, export_nondet, init_deferred) = self.carrier.engine.last_call_purity();
         let retires = matches!(&result, Err(fault) if fault.retires_vm());
         let reply = Reply::Called(result.map_err(|fault| fault.to_call_failure(source)));
         if diverged.get() || init_nondet || export_nondet {
             cache.mark_nondet(key);
-        } else if !retires {
+        } else if !retires && !init_deferred {
             let transcript = recorded.borrow();
             cache.record(key, &transcript, reply.clone());
         }

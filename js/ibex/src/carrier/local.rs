@@ -861,6 +861,7 @@ mod tests {
     fn kept(carrier: &IbexAppCarrier) -> Option<&'static str> {
         let entry = carrier.local_cache.take();
         let kind = entry.as_ref().map(|entry| match entry.module {
+            CachedModule::DeferredPolicy => "deferred policy",
             CachedModule::Template { .. } => "template",
             CachedModule::FreshEval { .. } => "fresh evaluation",
         });

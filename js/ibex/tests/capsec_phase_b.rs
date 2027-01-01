@@ -215,6 +215,10 @@ fn engine_calls_honor_the_configured_policy_on_each_fresh_evaluation() {
         Value::from_bytes(&first.value_bytes).unwrap().as_str(),
         Some("POST:https://api.example.com/app")
     );
+    // Call 1 with a policy runs through plain fresh evaluation with zero template capture.
+    assert_eq!(engine.template_captures(), 0);
+    assert_eq!(engine.template_resets(), 0);
+    assert_eq!(engine.fresh_fallbacks(), 1);
 
     session.set_session_grant(GrantSet::none()).unwrap();
     let denied = engine
@@ -225,7 +229,21 @@ fn engine_calls_honor_the_configured_policy_on_each_fresh_evaluation() {
         Some("CAP_DENIED:outside_grant:true")
     );
     assert_eq!(engine.template_captures(), 1);
+    assert_eq!(engine.template_resets(), 1);
+    assert_eq!(engine.fresh_fallbacks(), 1);
+
+    let denied_again = engine
+        .call_stateless(&module, "checkDeniedApp", &[], None)
+        .unwrap();
+    assert_eq!(
+        Value::from_bytes(&denied_again.value_bytes)
+            .unwrap()
+            .as_str(),
+        Some("CAP_DENIED:outside_grant:true")
+    );
+    assert_eq!(engine.template_captures(), 1);
     assert_eq!(engine.template_resets(), 2);
+    assert_eq!(engine.fresh_fallbacks(), 1);
 }
 
 #[test]
