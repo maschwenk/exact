@@ -151,24 +151,52 @@ fn seeded_an_extra_app_call_arrival_is_refused() {
     println!("{why}");
 }
 
+const IMPOSSIBLE: &str = "2 app-call schedules, 2 late, 2 duplicate, 0 newer-first (0 superseded), 0 restore pairs; 1 newer-first pairs cannot occur";
+
 #[test]
-fn a_dependent_press_keeps_the_ordering_gap_and_still_checks_the_new_reply() -> Result<(), String> {
+fn a_press_that_needs_the_first_reply_to_show_its_control_leaves_no_pair() -> Result<(), String> {
     check_dependent_press(
         2,
         r#"if item.title == "Loaded" && page == "first":
         button "Next" press=advance"#,
-        "was not accepted",
+        "held",
+        &[IMPOSSIBLE],
     )
 }
 
 #[test]
-fn an_accepted_press_can_depend_on_the_first_reply_to_release_the_second_call() -> Result<(), String>
-{
+fn a_press_that_needs_the_first_reply_to_make_its_call_leaves_no_pair() -> Result<(), String> {
     check_dependent_press(
         2,
         r#"if page == "first":
         button "Next" press=advance"#,
-        "did not release the same call",
+        "held",
+        &[IMPOSSIBLE],
+    )
+}
+
+#[test]
+fn a_control_that_the_first_reply_remounts_is_pressed_before_it() -> Result<(), String> {
+    check_dependent_press(
+        2,
+        r#"if page == "first":
+        for title in [item.title] key=title
+          button "Next" press=skip"#,
+        "held",
+        &["3 app-call schedules, 3 late, 3 duplicate, 1 newer-first (1 superseded)"],
+    )
+}
+
+#[test]
+fn another_control_can_make_the_second_call_before_the_first_reply() -> Result<(), String> {
+    check_dependent_press(
+        2,
+        r#"if item.title == "Loaded" && page == "first":
+        button "Next" press=skip
+      if item.title == "":
+        button "Skip" press=skip"#,
+        "held",
+        &["3 app-call schedules, 3 late, 3 duplicate, 1 newer-first (1 superseded)"],
     )
 }
 
@@ -180,13 +208,36 @@ fn a_press_before_the_last_can_depend_on_the_first_reply() -> Result<(), String>
         button "Reveal" press=reveal
       if ready && page == "first":
         button "Next" press=advance"#,
-        "the replay diverged",
+        "unknown",
+        &[
+            "while holding ticket 1: the replay diverged",
+            "2 app-call schedules, 2 late, 2 duplicate, 0 newer-first",
+            "unresolved newer-first pairs by target: item (1)",
+        ],
     )
 }
 
-/// The second call needs the first reply, so the pair stays unknown while each reply is
-/// checked late and twice.
-fn check_dependent_press(depth: u32, controls: &str, reason: &str) -> Result<(), String> {
+#[test]
+fn an_input_between_the_calls_that_needs_the_first_reply_keeps_the_ordering_gap(
+) -> Result<(), String> {
+    check_dependent_press(
+        3,
+        r#"if !ready:
+        button "Prepare" press=prepare
+      if ready && page == "first":
+        button "Next" press=skip"#,
+        "unknown",
+        &["while holding ticket 1: ", "unresolved newer-first pairs by target: item (1)"],
+    )
+}
+
+/// The press that makes the second call fails or makes no call while the first reply is held.
+fn check_dependent_press(
+    depth: u32,
+    controls: &str,
+    verdict: &str,
+    coverage: &[&str],
+) -> Result<(), String> {
     let dir = replay::Dir(replay::fresh()?);
     let app = dir.0.join("app.contract");
     std::fs::write(
@@ -201,6 +252,11 @@ component Catalog:
   state ready = false
   action reveal:
     ready = true
+  action skip:
+    page = "next"
+  action prepare:
+    if item.title == "Loaded":
+      ready = true
   action advance:
     if item.title == "Loaded":
       page = "next"
@@ -232,13 +288,10 @@ component Catalog:
         &ctx,
         true,
     );
-    assert_eq!(claim.verdict(), "unknown", "{claim}");
+    assert_eq!(claim.verdict(), verdict, "{claim}");
     let report = claim.to_string();
-    assert!(report.contains("while holding ticket 1: ") && report.contains(reason), "{report}");
-    assert!(report.contains("unresolved newer-first pairs by target: item (1)"), "{report}");
-    assert!(
-        report.contains("2 app-call schedules, 2 late, 2 duplicate, 0 newer-first"),
-        "{report}"
-    );
+    for part in coverage {
+        assert!(report.contains(part), "{report}");
+    }
     Ok(())
 }

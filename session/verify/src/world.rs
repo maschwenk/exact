@@ -183,6 +183,11 @@ impl<C> CallReleases<C> {
         Self { hold: earlier, ..Self::stop_at(ticket) }
     }
 
+    /// Replay with carrier answers to every call but this one.
+    pub fn without(ticket: u64) -> Self {
+        Self { hold: Some(ticket), ..Self::default() }
+    }
+
     fn record(&mut self, ticket: u64, call: Call<C>, sibling: Option<u64>) {
         if let Some(earlier) = self.last_by_target.insert(call.target.clone(), ticket).or(sibling) {
             self.earlier.insert(ticket, earlier);

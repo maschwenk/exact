@@ -1,6 +1,6 @@
 //! Schedules for one-shot app calls, replayed through the engine's completion door.
 use crate::results::{has_effects, retired_verdict, Fault};
-use crate::walk::{self, Context, Seen};
+use crate::walk::{self, Context, Input, Seen};
 use crate::world::{same_call, CallReleases, Released, World};
 use crate::{facts, Options, Seed};
 use exact_engine_api::{Call, Engine, Event, Reply, Verdict};
@@ -15,6 +15,7 @@ pub struct Checks {
     pairs: u64,
     superseded: u64,
     unpaired: BTreeMap<String, u64>,
+    impossible: u64,
     pub violation: Option<String>,
     pub restore: Option<String>,
     pub gap: Option<String>,
@@ -35,6 +36,12 @@ impl Checks {
             self.schedules, self.late, self.duplicates, self.pairs, self.superseded,
             u8::from(self.tried_restore),
         );
+        if self.impossible > 0 {
+            report.push_str(&format!(
+                "; {} newer-first pairs cannot occur, because no single input makes the newer call while the older reply is held",
+                self.impossible
+            ));
+        }
         if !self.unpaired.is_empty() {
             let targets = self
                 .unpaired
@@ -71,87 +78,99 @@ impl Checks {
                 facts::joined(&seen.path)
             );
             let run = || -> Result<(), Fault> {
-                let mut replay = |hold| -> Result<_, String> {
-                    let mut engine = make()?;
-                    #[cfg(test)]
-                    {
-                        self.work.0 += 1;
-                        self.work.1 += seen.path.len() as u64;
-                    }
-                    let holding = CallReleases::holding(ticket, hold);
-                    let mut released = walk::drive_calls(&mut engine, world, &seen.path, holding)??;
-                    let mut late = false;
-                    if seen.path.len() <= options.depth as usize {
-                        let tick = Event::Clock { by_ms: Some(0.) };
-                        late = walk::post(&mut engine, tick) == Verdict::Accepted;
-                        world.settle(&mut engine, &mut released)?;
-                    }
-                    let capability = matching(&released.calls, ticket, call)?.capability.clone();
-                    self.late += u64::from(late);
-                    Ok((engine, released, capability))
-                };
-                let mut paired = earlier;
-                let (mut engine, mut released, capability) = match (replay(earlier), earlier) {
-                    // An input or the newer call may need the older reply. The pair stays
-                    // unknown, and the newer reply is checked alone.
-                    (Err(why), Some(older)) => {
-                        *self.unpaired.entry(call.target.clone()).or_default() += 1;
-                        self.gap.get_or_insert_with(|| {
-                            format!("{name} while holding ticket {older}: {why}")
-                        });
-                        paired = None;
-                        replay(None)?
-                    }
-                    (replayed, _) => replayed?,
-                };
-                let reply = world.arrival(call, E::info(&call.capability));
-                let mut turn = engine.turns(0).len() as u64;
-                let mut fork = Arrival {
-                    engine: &mut engine,
-                    world,
-                    released: &mut released,
-                    ctx,
-                    turn: &mut turn,
-                    key: None,
-                };
-                let cancelled = fork.released.calls.cancelled.contains(&ticket);
-                self.arrive(
-                    &mut fork,
-                    ticket,
-                    (&capability, reply.clone()),
-                    cancelled.then_some("cancelled"),
-                )?;
-                let redirect = (options.seed == Some(Seed::ResultRedirectsDuplicate))
-                    .then(|| fork.released.calls.held.iter().next().copied())
-                    .flatten();
-                let duplicate = redirect
-                    .map_or(&capability, |id| &fork.released.calls.all[&id].capability)
-                    .clone();
-                self.duplicates += 1;
-                self.arrive(&mut fork, ticket, (&duplicate, reply.clone()), Some("duplicate"))?;
-                #[cfg(test)]
-                if options.seed == Some(Seed::ResultExtraArrival) {
-                    self.arrive(&mut fork, ticket, (&capability, reply), Some("duplicate"))?;
-                }
-                if let Some(older) = paired {
-                    let older_call = matching(&fork.released.calls, older, &calls.all[&older])?;
-                    let capability = older_call.capability.clone();
-                    let reply = fork.world.arrival(older_call, E::info(&capability));
-                    let superseded = fork.released.calls.cancelled.contains(&older);
-                    self.pairs += 1;
-                    self.superseded += u64::from(superseded);
+                // Each path to replay, its newer call, and the older call to answer after it.
+                let mut schedules = vec![(seen.path.clone(), ticket, call.clone(), earlier)];
+                let mut searched = false;
+                while let Some((path, ticket, call, paired)) = schedules.pop() {
+                    let mut replay = || -> Result<_, String> {
+                        let mut engine = make()?;
+                        #[cfg(test)]
+                        {
+                            self.work.0 += 1;
+                            self.work.1 += path.len() as u64;
+                        }
+                        let holding = CallReleases::holding(ticket, paired);
+                        let mut released = walk::drive_calls(&mut engine, world, &path, holding)??;
+                        let mut late = false;
+                        if path.len() <= options.depth as usize {
+                            let tick = Event::Clock { by_ms: Some(0.) };
+                            late = walk::post(&mut engine, tick) == Verdict::Accepted;
+                            world.settle(&mut engine, &mut released)?;
+                        }
+                        let capability =
+                            matching(&released.calls, ticket, &call)?.capability.clone();
+                        self.late += u64::from(late);
+                        Ok((engine, released, capability))
+                    };
+                    let (mut engine, mut released, capability) = match (replay(), paired) {
+                        // An input or the newer call may need the older reply. Check the newer reply
+                        // alone, and pair the older reply with each newer call made while it is held.
+                        (Err(why), Some(older)) if !searched => {
+                            searched = true;
+                            match newer_calls(&seen.path, older, make, world, ctx) {
+                                Ok(found) if found.is_empty() => self.impossible += 1,
+                                Ok(found) => schedules.extend(found),
+                                Err(_) => {
+                                    *self.unpaired.entry(call.target.clone()).or_default() += 1;
+                                    self.gap.get_or_insert_with(|| {
+                                        format!("{name} while holding ticket {older}: {why}")
+                                    });
+                                }
+                            }
+                            schedules.push((path, ticket, call, None));
+                            continue;
+                        }
+                        (replayed, _) => replayed?,
+                    };
+                    let reply = world.arrival(&call, E::info(&call.capability));
+                    let mut turn = engine.turns(0).len() as u64;
+                    let mut fork = Arrival {
+                        engine: &mut engine,
+                        world,
+                        released: &mut released,
+                        ctx,
+                        turn: &mut turn,
+                        key: None,
+                    };
+                    let cancelled = fork.released.calls.cancelled.contains(&ticket);
                     self.arrive(
                         &mut fork,
-                        older,
-                        (&capability, reply),
-                        superseded.then_some("superseded"),
+                        ticket,
+                        (&capability, reply.clone()),
+                        cancelled.then_some("cancelled"),
                     )?;
+                    let redirect = (options.seed == Some(Seed::ResultRedirectsDuplicate))
+                        .then(|| fork.released.calls.held.iter().next().copied())
+                        .flatten();
+                    let duplicate = redirect
+                        .map_or(&capability, |id| &fork.released.calls.all[&id].capability)
+                        .clone();
+                    self.duplicates += 1;
+                    self.arrive(&mut fork, ticket, (&duplicate, reply.clone()), Some("duplicate"))?;
+                    #[cfg(test)]
+                    if options.seed == Some(Seed::ResultExtraArrival) {
+                        self.arrive(&mut fork, ticket, (&capability, reply), Some("duplicate"))?;
+                    }
+                    if let Some(older) = paired {
+                        let older_call = matching(&fork.released.calls, older, &calls.all[&older])?;
+                        let capability = older_call.capability.clone();
+                        let reply = fork.world.arrival(older_call, E::info(&capability));
+                        let superseded = fork.released.calls.cancelled.contains(&older);
+                        self.pairs += 1;
+                        self.superseded += u64::from(superseded);
+                        self.arrive(
+                            &mut fork,
+                            older,
+                            (&capability, reply),
+                            superseded.then_some("superseded"),
+                        )?;
+                    }
+                    #[cfg(test)]
+                    {
+                        self.work.2 += released.calls.answered;
+                    }
+                    self.schedules += 1;
                 }
-                #[cfg(test)]
-                {
-                    self.work.2 += released.calls.answered;
-                }
-                self.schedules += 1;
                 Ok(())
             };
             if let Err(fault) = ctx.probe(&name, run) {
@@ -251,6 +270,52 @@ fn matching<'a, C>(
         .ok_or_else(|| {
             format!("the deferred replay did not release the same call for ticket {ticket}")
         })
+}
+
+/// Each newer call to the target of `older` that one offered input makes, in place of the last input
+/// of `path`, while the reply of `older` is held. An error leaves the pair unknown.
+fn newer_calls<E, M>(
+    path: &[Input],
+    older: u64,
+    make: &M,
+    world: &mut World,
+    ctx: &Context<'_>,
+) -> Result<Vec<(Vec<Input>, u64, Call<E::Capability>, Option<u64>)>, String>
+where
+    E: Carries + Provenance,
+    M: Fn() -> Result<E, String>,
+{
+    let before = &path[..path.len() - 1];
+    let mut engine = make()?;
+    let held = walk::drive_calls(&mut engine, world, before, CallReleases::without(older))??;
+    if !held.calls.held.contains(&older) {
+        return Err("the last input makes both calls".into());
+    }
+    let shown = walk::observe(&mut engine, held.key(), ctx)?;
+    if let Some(why) = shown.unread {
+        return Err(why);
+    }
+    let mut found = Vec::new();
+    for input in walk::offered(&shown, walk::deadline(&engine, ctx)) {
+        let path = [before, &[input]].concat();
+        let mut engine = make()?;
+        // A refused input makes no call.
+        let Ok(next) = walk::drive_calls(&mut engine, world, &path, CallReleases::without(older))?
+        else {
+            continue;
+        };
+        for ticket in &next.calls.latest {
+            if next.calls.earlier.get(ticket) == Some(&older) {
+                let call = next.calls.all[ticket].clone();
+                found.push((path.clone(), *ticket, call, Some(older)));
+            }
+        }
+    }
+    // An input between the two calls can act differently without the older reply.
+    if found.is_empty() && !held.calls.latest.contains(&older) {
+        return Err("the older call is not from the input before the last".into());
+    }
+    Ok(found)
 }
 
 /// A restore to before launch rebuilds the engine with the same session identity.

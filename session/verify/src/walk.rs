@@ -316,8 +316,7 @@ impl Found {
         if let Some(why) = declined_last {
             self.declined.push((path.clone(), why));
         }
-        let deadline =
-            if ctx.plan.timers.is_empty() { None } else { engine.read_engine().deadline() };
+        let deadline = deadline(&engine, ctx);
         let time = deadline.map(|d| (d.at_ms.to_bits(), d.now_ms.to_bits()));
         let mut merged = None;
         if options.merge == Merge::Key {
@@ -458,19 +457,15 @@ where
             continue;
         }
         let state = &found.states[at];
-        let presses = state.observed.presses.iter().map(|&n| Input::Press(n));
-        let scrolls = state.observed.scrolls.iter().map(|&n| Input::Scroll(n));
-        let timer = if options.seed == Some(crate::Seed::TimerSkipsDeadline) {
-            None
-        } else {
-            state.deadline.map(|d| Input::Timer((d.at_ms - d.now_ms).max(0.)))
-        };
+        let deadline =
+            state.deadline.filter(|_| options.seed != Some(crate::Seed::TimerSkipsDeadline));
         #[cfg(test)]
-        let duplicate =
-            timer.clone().filter(|_| options.seed == Some(crate::Seed::TimerExtraInput));
+        let duplicate = deadline
+            .filter(|_| options.seed == Some(crate::Seed::TimerExtraInput))
+            .map(|d| Input::Timer((d.at_ms - d.now_ms).max(0.)));
         #[cfg(not(test))]
         let duplicate = None;
-        let offered = presses.chain(scrolls).chain([Input::Back]).chain(timer).chain(duplicate);
+        let offered = offered(&state.observed, deadline).chain(duplicate);
         for input in offered.collect::<Vec<_>>() {
             found.events += 1;
             #[cfg(test)]
@@ -721,6 +716,19 @@ where
         }
     }
     Ok(Ok((work, declined_last)))
+}
+
+/// Each input that the walk tries in a state.
+pub fn offered(shown: &Observed, deadline: Option<Deadline>) -> impl Iterator<Item = Input> + '_ {
+    let presses = shown.presses.iter().map(|&n| Input::Press(n));
+    let scrolls = shown.scrolls.iter().map(|&n| Input::Scroll(n));
+    let timer = deadline.map(|d| Input::Timer((d.at_ms - d.now_ms).max(0.)));
+    presses.chain(scrolls).chain([Input::Back]).chain(timer)
+}
+
+/// The next deadline of a plan that declares timers.
+pub fn deadline<E: Provenance>(engine: &E, ctx: &Context<'_>) -> Option<Deadline> {
+    (!ctx.plan.timers.is_empty()).then(|| engine.read_engine().deadline()).flatten()
 }
 
 pub fn post<E: Engine>(engine: &mut E, event: Event) -> Verdict {
