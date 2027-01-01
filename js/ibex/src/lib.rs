@@ -40,6 +40,9 @@ mod clock;
 #[cfg(feature = "test-zone")]
 pub use clock::TestClock;
 pub mod download;
+mod engine_cache;
+pub use engine_cache::VerifiedModuleCache;
+use engine_cache::{CachedBytes, CachedEntry, CachedModule, ModuleRef};
 mod faults;
 mod host;
 mod runtime;

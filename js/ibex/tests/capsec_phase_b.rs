@@ -224,7 +224,103 @@ fn engine_calls_honor_the_configured_policy_on_each_fresh_evaluation() {
         Value::from_bytes(&denied.value_bytes).unwrap().as_str(),
         Some("CAP_DENIED:outside_grant:true")
     );
+    assert_eq!(engine.template_captures(), 1);
+    assert_eq!(engine.template_resets(), 2);
+}
+
+#[test]
+fn top_level_policy_cap_falls_back_to_fresh_eval_without_probe_http() {
+    use exact_js_api::{BytecodeFormat, CompiledModule, EngineConfig, JsEngine};
+    use exact_js_ibex::IbexEngine;
+    use exact_plan::Value;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingApi(Arc<AtomicUsize>);
+    impl HttpTransport for CountingApi {
+        fn resolve_ips(&self, _host: &str) -> Result<Vec<IpAddr>, String> {
+            Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+        }
+        fn send_hop(
+            &self,
+            req: &HttpRequest,
+            _resolved_ip: IpAddr,
+            _: &mut dyn FnMut(usize) -> Result<(), CarrierError>,
+        ) -> Result<HttpResponse<Box<dyn std::io::Read>>, CarrierError> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = format!("{n}:{}", req.url);
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Box::new(std::io::Cursor::new(body.into_bytes())),
+            })
+        }
+    }
+    impl JsHttpTransport for CountingApi {}
+
+    let policy = build_resolved_policy();
+    let mut allowed_capabilities = HashMap::new();
+    let mut app_caps = HashSet::new();
+    app_caps.insert("exact:http".to_string());
+    allowed_capabilities.insert("app".to_string(), app_caps);
+    let mut files = HashMap::new();
+    files.insert(
+        "app.js".into(),
+        (
+            "app".into(),
+            r#"
+            import { fetch } from "exact:http";
+            const eager = fetch("https://api.example.com/eager");
+            export function value() { return eager; }
+            "#
+            .into(),
+        ),
+    );
+    let mut resolver = MapResolver { files };
+    let opts = CompileOptions {
+        is_typescript: false,
+        filename: "app.js".into(),
+        return_module_namespace: true,
+        package_policy: Some(PackagePolicy {
+            allowed_imports: HashMap::new(),
+            allowed_capabilities,
+            default_deny_imports: true,
+            default_deny_capabilities: true,
+            freeze_cjs_exports: true,
+        }),
+        ..CompileOptions::default()
+    };
+    let bytes = compile_with_resolver("app.js", &mut resolver, &opts).unwrap();
+    let approval = ApprovedDeployRecord::from_artifacts(&bytes, &policy);
+    let session = CapSecSession::new(policy).with_approval_record(approval);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let cap_resolver = CapSecResolver::new(session).with_http(Arc::new(CountingApi(hits.clone())));
+    let mut engine = IbexEngine::new(EngineConfig::default())
+        .unwrap()
+        .with_runtime_profile(RuntimeProfile::CORE.with(ibex_bc::PROFILE_FETCH));
+    engine.set_capability_resolver(cap_resolver);
+    let module = CompiledModule {
+        name: "app".into(),
+        format: BytecodeFormat::Ibex,
+        bytes,
+    };
+
+    let first = engine.call_stateless(&module, "value", &[], None).unwrap();
+    let second = engine.call_stateless(&module, "value", &[], None).unwrap();
+    assert_eq!(
+        Value::from_bytes(&first.value_bytes).unwrap().as_str(),
+        Some("1:https://api.example.com/eager")
+    );
+    assert_eq!(
+        Value::from_bytes(&second.value_bytes).unwrap().as_str(),
+        Some("2:https://api.example.com/eager")
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "probe must not issue live HTTP"
+    );
     assert_eq!(engine.template_captures(), 0);
+    assert_eq!(engine.fresh_fallbacks(), 2);
 }
 
 #[test]

@@ -1,8 +1,11 @@
 //! Local calls whose provider answers at once, for the hostless runner.
+
 use super::*;
+use crate::carrier::transcript::{AnsKey, CallKey, ReqKey, TranscriptCache, WalkStep};
 use crate::carrier::{one_shot, refused_reply};
 use crate::JsHttpTransport;
 use exact_engine_api::Kind;
+use std::sync::Arc;
 
 type Answer = dyn Fn(LocalRequest) -> Result<Vec<u8>, CallFailure>;
 
@@ -78,6 +81,7 @@ impl IbexAppCarrier {
 pub struct HostlessCarrier {
     carrier: IbexAppCarrier,
     answers: Option<Rc<Answer>>,
+    transcripts: Option<Arc<TranscriptCache>>,
 }
 
 impl HostlessCarrier {
@@ -101,7 +105,23 @@ impl HostlessCarrier {
             carrier.engine = carrier.engine.with_turn_host();
         }
         let answers = local.map(Rc::from);
-        Ok(Self { carrier, answers })
+        Ok(Self {
+            carrier,
+            answers,
+            transcripts: None,
+        })
+    }
+
+    /// Attach a run-scoped interaction-tree memoization cache shared across verification workers.
+    pub fn with_transcript_cache(mut self, cache: Arc<TranscriptCache>) -> Self {
+        self.transcripts = Some(cache);
+        self
+    }
+
+    /// Attach a run-scoped verified-module cache shared across verification workers.
+    pub fn with_verified_module_cache(mut self, cache: Arc<crate::VerifiedModuleCache>) -> Self {
+        self.carrier.engine.set_verified_module_cache(cache);
+        self
     }
 
     /// Select the authored test's date and zone before the first module evaluation.
@@ -141,8 +161,76 @@ impl HostlessCarrier {
         let Some(answer) = &self.answers else {
             return self.carrier.reply(Some(target), source, args);
         };
-        let target = one_shot(Some(target));
-        let result = (self.carrier).invoke_immediate(target, source, args, answer.clone());
-        Reply::Called(result.map_err(|fault| fault.to_call_failure(source)))
+        let target_opt = one_shot(Some(target));
+        let Some(cache) = self.transcripts.clone() else {
+            let result = (self.carrier).invoke_immediate(target_opt, source, args, answer.clone());
+            return Reply::Called(result.map_err(|fault| fault.to_call_failure(source)));
+        };
+        let key = CallKey {
+            target: target_opt.map(str::to_owned),
+            source: source.to_owned(),
+            args: args.to_vec(),
+        };
+        let mut prefix_keys: Vec<(ReqKey, AnsKey)> = Vec::new();
+        let mut prefix_results: Vec<Result<Vec<u8>, CallFailure>> = Vec::new();
+        loop {
+            match cache.step(&key, &prefix_keys) {
+                WalkStep::Hit(reply) => return reply,
+                WalkStep::Ask(req) => {
+                    let id = (prefix_keys.len() + 1) as u64;
+                    let live = (answer)(LocalRequest {
+                        id,
+                        package: req.package.clone(),
+                        operation: req.operation.clone(),
+                        args: req.args.clone(),
+                        before_wait: req.before_wait,
+                    });
+                    let ans_key = AnsKey::from_result(&live);
+                    prefix_keys.push((req, ans_key));
+                    prefix_results.push(live);
+                }
+                WalkStep::Miss => break,
+            }
+        }
+        let recorded: Rc<RefCell<Vec<(ReqKey, AnsKey)>>> = Rc::new(RefCell::new(Vec::new()));
+        let diverged: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
+        let prefix_len = prefix_keys.len();
+        let prefix_keys_rc = Rc::new(prefix_keys);
+        let prefix_results_rc = Rc::new(prefix_results);
+        let recorded_cb = recorded.clone();
+        let diverged_cb = diverged.clone();
+        let answer_cb = answer.clone();
+        let wrapped: Rc<Answer> = Rc::new(move |request: LocalRequest| {
+            let req_key = ReqKey {
+                package: request.package.clone(),
+                operation: request.operation.clone(),
+                args: request.args.clone(),
+                before_wait: request.before_wait,
+            };
+            let idx = recorded_cb.borrow().len();
+            let res = if !diverged_cb.get() && idx < prefix_len && prefix_keys_rc[idx].0 == req_key
+            {
+                prefix_results_rc[idx].clone()
+            } else {
+                if idx < prefix_len {
+                    diverged_cb.set(true);
+                }
+                (answer_cb)(request)
+            };
+            let ans_key = AnsKey::from_result(&res);
+            recorded_cb.borrow_mut().push((req_key, ans_key));
+            res
+        });
+        let result = (self.carrier).invoke_immediate(target_opt, source, args, wrapped);
+        let (init_nondet, export_nondet) = self.carrier.engine.last_call_purity();
+        let retires = matches!(&result, Err(fault) if fault.retires_vm());
+        let reply = Reply::Called(result.map_err(|fault| fault.to_call_failure(source)));
+        if diverged.get() || init_nondet || export_nondet {
+            cache.mark_nondet(key);
+        } else if !retires {
+            let transcript = recorded.borrow();
+            cache.record(key, &transcript, reply.clone());
+        }
+        reply
     }
 }

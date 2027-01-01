@@ -219,6 +219,7 @@ impl IbexActorRuntime {
             engine.release_idle_vm();
             engine.replace_retired_runtime();
             engine.turn_host = None;
+            engine.policy = None;
             engine.install_policy = None;
         }
     }

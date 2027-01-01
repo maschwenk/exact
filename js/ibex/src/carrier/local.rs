@@ -862,7 +862,7 @@ mod tests {
         let entry = carrier.local_cache.take();
         let kind = entry.as_ref().map(|entry| match entry.module {
             CachedModule::Template { .. } => "template",
-            CachedModule::FreshEval => "fresh evaluation",
+            CachedModule::FreshEval { .. } => "fresh evaluation",
         });
         carrier.local_cache.set(entry);
         kind

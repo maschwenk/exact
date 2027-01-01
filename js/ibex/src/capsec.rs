@@ -77,11 +77,105 @@ pub(crate) fn carrier_error_js(vm: &mut Vm, error: CarrierError) -> JsValue {
 }
 
 #[derive(Clone)]
+pub(crate) enum PolicyCapSpec {
+    Http { principal: String },
+    Secret { principal: String, op: &'static str },
+}
+
+pub(crate) struct PolicyProbeState {
+    pub(crate) counters: Arc<crate::host::TurnCounters>,
+    pub(crate) caps: Vec<(ibex_vm::cap_table::CapSlot, PolicyCapSpec)>,
+}
+
+pub(crate) type PolicyProbe = Arc<std::sync::Mutex<PolicyProbeState>>;
+
+pub(crate) fn mint_policy_cap(
+    vm: &mut Vm,
+    name: &str,
+    probe: Option<&PolicyProbe>,
+    spec: PolicyCapSpec,
+    make_live: impl FnOnce() -> ibex_vm::cap_table::CapCallback,
+) -> Result<(JsValue, ibex_vm::cap_table::CapSlot), ibex_vm::VmError> {
+    if let Some(probe) = probe {
+        let counters = probe.lock().unwrap().counters.clone();
+        let (val, slot) = vm.mint_host_cap(name, crate::host::probe_cap(counters))?;
+        probe.lock().unwrap().caps.push((slot, spec));
+        Ok((val, slot))
+    } else {
+        vm.mint_host_cap(name, make_live())
+    }
+}
+
+#[derive(Clone)]
 struct HttpBinding {
     carrier: Arc<ExactHttpCarrier>,
     waited: Option<Arc<AtomicBool>>,
     files: Result<upload::Read, &'static str>,
     replies: Result<download::Read, &'static str>,
+    policy_calls: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl HttpBinding {
+    fn make_callback(self, pkg: String) -> ibex_vm::cap_table::CapCallback {
+        Box::new(move |vm, _this, args| {
+            self.policy_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Set before the request, so a failure or a refusal ends the press too.
+            if let Some(waited) = &self.waited {
+                waited.store(true, Ordering::Relaxed);
+            }
+            let Some(url) = args.first().copied().and_then(|v| js_str(vm, v)) else {
+                return Err(vm.make_type_error("http.fetch(url, method?) requires a URL"));
+            };
+            if let Some(options) = args.get(1).copied().filter(|v| v.is_object()) {
+                let url = url.into_owned();
+                let (method, headers, body, to) =
+                    http_options(vm, options, self.files, self.replies, false)?;
+                let limit = http_headroom(vm);
+                let began = Instant::now();
+                let answer = self
+                    .carrier
+                    .fetch_to(&pkg, &url, &method, headers, body, limit, to);
+                exclude_wait(vm, began);
+                return match answer {
+                    Ok((resp, written)) => http_response_js(vm, resp, written),
+                    Err(err) => Err(carrier_error_js(vm, err)),
+                };
+            }
+            let method = args
+                .get(1)
+                .copied()
+                .and_then(|v| js_str(vm, v))
+                .unwrap_or(Cow::Borrowed("GET"));
+            let body = args
+                .get(2)
+                .copied()
+                .and_then(|v| js_str(vm, v))
+                .map(Cow::into_owned)
+                .unwrap_or_default();
+            let began = Instant::now();
+            let fetch_res = self.carrier.fetch_simple(
+                &pkg,
+                &url,
+                &method,
+                body.into_bytes(),
+                http_headroom(vm),
+            );
+            drop(method);
+            drop(url);
+            exclude_wait(vm, began);
+            match fetch_res {
+                Ok(resp) => {
+                    let text = String::from_utf8_lossy(&resp.body);
+                    let sp = vm
+                        .alloc_str(&text)
+                        .map_err(|_| vm.make_range_error("out of memory"))?;
+                    Ok(JsValue::from_string(sp))
+                }
+                Err(err) => Err(carrier_error_js(vm, err)),
+            }
+        })
+    }
 }
 
 /// Gate 1 + Gate 2 [`CapabilityResolver`] bridging [`CapSecSession`] into `ibex_vm::Vm`.
@@ -90,6 +184,8 @@ pub struct CapSecResolver {
     session: CapSecSession,
     http: Option<HttpBinding>,
     secrets: Option<crate::capsec_secrets::Mint>,
+    probe: Option<PolicyProbe>,
+    policy_calls: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(feature = "direct")]
     direct_app: Option<crate::capsec_direct::Mint>,
     #[cfg(feature = "direct")]
@@ -104,10 +200,44 @@ impl CapSecResolver {
             session,
             http: None,
             secrets: None,
+            probe: None,
+            policy_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(feature = "direct")]
             direct_app: None,
             #[cfg(feature = "direct")]
             direct_table: None,
+        }
+    }
+
+    pub(crate) fn policy_call_count(&self) -> u64 {
+        self.policy_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn with_probe(&self, probe: PolicyProbe) -> Self {
+        let mut cloned = self.clone();
+        cloned.probe = Some(probe);
+        cloned
+    }
+
+    pub(crate) fn make_cap_callback(
+        &self,
+        spec: &PolicyCapSpec,
+    ) -> Result<ibex_vm::cap_table::CapCallback, exact_js_api::RuntimeFault> {
+        match spec {
+            PolicyCapSpec::Http { principal } => {
+                let binding = self.http.clone().ok_or_else(|| {
+                    exact_js_api::RuntimeFault::runtime_error("exact:http carrier not configured")
+                })?;
+                Ok(binding.make_callback(principal.clone()))
+            }
+            PolicyCapSpec::Secret { principal, op } => {
+                let mint = self.secrets.as_ref().ok_or_else(|| {
+                    exact_js_api::RuntimeFault::runtime_error(
+                        "exact:secrets carrier not configured",
+                    )
+                })?;
+                Ok(mint.make_callback(principal, op))
+            }
         }
     }
 
@@ -143,13 +273,14 @@ impl CapSecResolver {
             waited: gate.map(|gate| gate.waited.clone()),
             files,
             replies,
+            policy_calls: self.policy_calls.clone(),
         });
         self
     }
 
     /// Bind `exact:secrets` to what `mint` makes.
     pub(crate) fn with_secrets(mut self, mint: crate::capsec_secrets::Mint) -> Self {
-        self.secrets = Some(mint);
+        self.secrets = Some(mint.with_counter(self.policy_calls.clone()));
         self
     }
 
@@ -185,67 +316,16 @@ impl CapSecResolver {
             ));
         };
         let pkg = principal.to_string();
-        let (fetch_fn, _) = vm
-            .mint_host_cap(
-                "exact:http.fetch",
-                Box::new(move |vm, _this, args| {
-                    // Set before the request, so a failure or a refusal ends the press too.
-                    if let Some(waited) = &binding.waited {
-                        waited.store(true, Ordering::Relaxed);
-                    }
-                    let Some(url) = args.first().copied().and_then(|v| js_str(vm, v)) else {
-                        return Err(vm.make_type_error("http.fetch(url, method?) requires a URL"));
-                    };
-                    if let Some(options) = args.get(1).copied().filter(|v| v.is_object()) {
-                        let url = url.into_owned();
-                        let (method, headers, body, to) =
-                            http_options(vm, options, binding.files, binding.replies, false)?;
-                        let limit = http_headroom(vm);
-                        let began = Instant::now();
-                        let answer = binding
-                            .carrier
-                            .fetch_to(&pkg, &url, &method, headers, body, limit, to);
-                        exclude_wait(vm, began);
-                        return match answer {
-                            Ok((resp, written)) => http_response_js(vm, resp, written),
-                            Err(err) => Err(carrier_error_js(vm, err)),
-                        };
-                    }
-                    let method = args
-                        .get(1)
-                        .copied()
-                        .and_then(|v| js_str(vm, v))
-                        .unwrap_or(Cow::Borrowed("GET"));
-                    let body = args
-                        .get(2)
-                        .copied()
-                        .and_then(|v| js_str(vm, v))
-                        .map(Cow::into_owned)
-                        .unwrap_or_default();
-                    let began = Instant::now();
-                    let fetch_res = binding.carrier.fetch_simple(
-                        &pkg,
-                        &url,
-                        &method,
-                        body.into_bytes(),
-                        http_headroom(vm),
-                    );
-                    drop(method);
-                    drop(url);
-                    exclude_wait(vm, began);
-                    match fetch_res {
-                        Ok(resp) => {
-                            let text = String::from_utf8_lossy(&resp.body);
-                            let sp = vm
-                                .alloc_str(&text)
-                                .map_err(|_| vm.make_range_error("out of memory"))?;
-                            Ok(JsValue::from_string(sp))
-                        }
-                        Err(err) => Err(carrier_error_js(vm, err)),
-                    }
-                }),
-            )
-            .map_err(|_| vm.make_range_error("capability table exhausted"))?;
+        let (fetch_fn, _) = mint_policy_cap(
+            vm,
+            "exact:http.fetch",
+            self.probe.as_ref(),
+            PolicyCapSpec::Http {
+                principal: pkg.clone(),
+            },
+            move || binding.make_callback(pkg),
+        )
+        .map_err(|_| vm.make_range_error("capability table exhausted"))?;
         wrap_frozen_binding(vm, &[("fetch", fetch_fn)])
     }
 }
@@ -312,7 +392,7 @@ impl CapabilityResolver for CapSecResolver {
         match cap_spec {
             "exact:http" => self.mint_http_binding(vm, package_id),
             "exact:secrets" => match &self.secrets {
-                Some(mint) => mint(vm, package_id),
+                Some(mint) => mint.mint(vm, package_id, self.probe.as_ref()),
                 None => Err(vm.make_cap_denied_error(
                     DenialReason::OutsideGrant.as_str(),
                     "secret.keep",

@@ -26,8 +26,55 @@ use ibex_vm::Vm;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-/// Mints the `exact:secrets` namespace for a package.
-pub(crate) type Mint = Arc<dyn Fn(&mut Vm, &str) -> Result<JsValue, JsValue> + Send + Sync>;
+/// Mints the `exact:secrets` namespace for a package, and creates per-turn callbacks for
+/// template resets.
+#[derive(Clone)]
+pub(crate) struct Mint {
+    mint: Arc<
+        dyn Fn(
+                &mut Vm,
+                &str,
+                Option<&crate::capsec::PolicyProbe>,
+                Option<&Arc<std::sync::atomic::AtomicU64>>,
+            ) -> Result<JsValue, JsValue>
+            + Send
+            + Sync,
+    >,
+    callback: Arc<
+        dyn Fn(
+                &str,
+                &'static str,
+                Option<&Arc<std::sync::atomic::AtomicU64>>,
+            ) -> ibex_vm::cap_table::CapCallback
+            + Send
+            + Sync,
+    >,
+    counter: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl Mint {
+    pub(crate) fn with_counter(mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.counter = Some(counter);
+        self
+    }
+
+    pub(crate) fn mint(
+        &self,
+        vm: &mut Vm,
+        principal: &str,
+        probe: Option<&crate::capsec::PolicyProbe>,
+    ) -> Result<JsValue, JsValue> {
+        (self.mint)(vm, principal, probe, self.counter.as_ref())
+    }
+
+    pub(crate) fn make_callback(
+        &self,
+        principal: &str,
+        op: &'static str,
+    ) -> ibex_vm::cap_table::CapCallback {
+        (self.callback)(principal, op, self.counter.as_ref())
+    }
+}
 
 /// Opens the secrets of one engine, whose writes run only while the flag is set. Calls that
 /// wait at the same time each have an engine, so none sees what another read.
@@ -93,7 +140,21 @@ pub(crate) fn bind(store: Arc<dyn SecretStore>) -> Bind {
         let store = store.clone();
         let carrier = ExactSecretCarrier::new(session.clone(), store, lines, call.clone(), armed);
         let carrier = Arc::new(carrier);
-        let mint: Mint = Arc::new(move |vm, principal| mint_binding(vm, &carrier, principal));
+        let carrier_cb = carrier.clone();
+        let mint = Mint {
+            mint: Arc::new(move |vm, principal, probe, counter| {
+                mint_binding(vm, &carrier, principal, probe, counter)
+            }),
+            callback: Arc::new(move |principal, op, counter| {
+                make_secret_callback(
+                    carrier_cb.clone(),
+                    principal.to_owned(),
+                    op,
+                    counter.cloned(),
+                )
+            }),
+            counter: None,
+        };
         let watch: Arc<dyn Watch> = Arc::new(JsSecretWatch(call));
         (mint, watch)
     })
@@ -151,27 +212,49 @@ fn name_arg(vm: &mut Vm, args: &[JsValue], call: &str) -> Result<String, JsValue
         .ok_or_else(|| vm.make_type_error(&format!("secrets.{call} requires a string name")))
 }
 
+fn make_secret_callback(
+    carrier: Arc<ExactSecretCarrier>,
+    principal: String,
+    call: &'static str,
+    counter: Option<Arc<std::sync::atomic::AtomicU64>>,
+) -> ibex_vm::cap_table::CapCallback {
+    Box::new(move |vm, _this, args| {
+        if let Some(counter) = &counter {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let outcome = run(vm, &carrier, &principal, call, args);
+        settled(vm, outcome)
+    })
+}
+
 /// The frozen `exact:secrets` namespace for `principal`.
 fn mint_binding(
     vm: &mut Vm,
     carrier: &Arc<ExactSecretCarrier>,
     principal: &str,
+    probe: Option<&crate::capsec::PolicyProbe>,
+    counter: Option<&Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<JsValue, JsValue> {
     let saved = vm.push_root(JsValue::UNDEFINED);
     let mut fns = Vec::with_capacity(3);
     for call in ["read", "write", "remove"] {
         let carrier = carrier.clone();
-        let principal = principal.to_owned();
-        let minted = vm.mint_host_cap(
-            match call {
-                "read" => "exact:secrets.read",
-                "write" => "exact:secrets.write",
-                _ => "exact:secrets.remove",
+        let principal_owned = principal.to_owned();
+        let counter_cloned = counter.cloned();
+        let name = match call {
+            "read" => "exact:secrets.read",
+            "write" => "exact:secrets.write",
+            _ => "exact:secrets.remove",
+        };
+        let minted = crate::capsec::mint_policy_cap(
+            vm,
+            name,
+            probe,
+            crate::capsec::PolicyCapSpec::Secret {
+                principal: principal_owned.clone(),
+                op: call,
             },
-            Box::new(move |vm, _this, args| {
-                let outcome = run(vm, &carrier, &principal, call, args);
-                settled(vm, outcome)
-            }),
+            move || make_secret_callback(carrier, principal_owned, call, counter_cloned),
         );
         match minted {
             Ok((function, _)) => fns.push(vm.push_root(function)),
