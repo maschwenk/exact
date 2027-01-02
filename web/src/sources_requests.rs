@@ -1,5 +1,6 @@
 //! Writes the request that a source sends: its URL, headers and body.
 use super::*;
+use exact_data_seam::fetch_template::may_resolve_away;
 
 /// Every request carrier has one admission row. The web session backend holds secrets.
 #[derive(Clone, Copy, Debug)]
@@ -90,6 +91,61 @@ pub(crate) fn carried(plan: &Plan, f: &exact_plan::FetchesRow) -> bool {
                         TypeKind::String | TypeKind::Bool
                     )
                 })))
+}
+
+/// Whether an argument can make a dot segment in the address, which the browser resolves.
+fn makes_dots(plan: &Plan, f: &exact_plan::FetchesRow) -> bool {
+    use exact_plan::{bytecode::instructions, Opcode, StrId};
+    let row = &plan.sources[f.source.0 as usize];
+    let source = plan.str(row.name);
+    let sent = plan.actions.iter().any(|action| {
+        instructions(plan.code(action.body))
+            .filter_map(Result::ok)
+            .any(|op| op.op == Opcode::Send && plan.str(StrId(op.args[1] as u32)) == source)
+    });
+    let open = |i: usize| {
+        let asks = plan
+            .resources
+            .iter()
+            .filter(|r| plan.str(r.source) == source);
+        sent || !plan.resource_pages.is_empty()
+            || asks
+                .filter_map(|r| r.args.iter().nth(i))
+                .any(|arg| crate::routes::dot_text(plan, plan.arg(arg).expr))
+    };
+    may_resolve_away(plan.str(f.url), |name| {
+        // The check of a server address refuses its own segments.
+        let mut names = plan.fetch_parts(f.params).map(|(name, _)| name);
+        let at = names.position(|n| n == name && plan.fetch_server(f) != Some(name));
+        at.is_some_and(|i| {
+            let ty = plan.source_params[row.params.start as usize + i].ty;
+            plan.type_(ty).kind == TypeKind::String && open(i)
+        })
+    })
+}
+
+/// Stands for a refused address. It parses, and no browser sends a request to it.
+pub(crate) const REFUSED: &str = "'about:'";
+
+/// The check of `exact_plan::resolves_away`, written after the expression of an address. It puts
+/// `REFUSED` in place of a refused one, so that the request fails on its own. A kept write looks
+/// for it, as it would wait for a network.
+pub(crate) fn unmoved(plan: &Plan, f: &exact_plan::FetchesRow) -> String {
+    crate::resource::optional(makes_dots(plan, f), || {
+        let path = plan.str(f.url).split('?').next().unwrap_or_default();
+        let path = path.to_ascii_lowercase();
+        // Arguments are encoded, so only the source itself can write a dot as `%2e`.
+        let dot = choose(path.contains("%2e"), "(?:[.]|%2[eE])", "[.]");
+        let dots = |s: &&str| matches!(s.replace("%2e", ".").as_str(), "." | "..");
+        match path.split('/').filter(dots).count() {
+            0 => format!(r".replace(/^[^?]*\/{dot}{{1,2}}([/?#].*|$)/,{REFUSED})"),
+            // The segments that the source itself declares stay.
+            own => format!(
+                r".replace(/^([^?]*?\/{dot}{{1,2}}(?=[/?]|$)){{{}}}.*/,{REFUSED})",
+                own + 1
+            ),
+        }
+    })
 }
 
 pub(super) fn request_helpers(plan: &Plan) -> bool {
@@ -269,6 +325,9 @@ pub(crate) fn request(plan: &Plan, f: &exact_plan::FetchesRow) -> Checked<String
         }
         None => template(url, &names, true)?,
     };
+    if makes_dots(plan, f) {
+        url = format!("({url}){}", unmoved(plan, f));
+    }
     if plan.str(f.origin) == exact_plan::Plan::SERVING_ORIGIN {
         // Resolve against the document origin even when markup supplies a different base URL.
         let message = quote(exact_plan::Plan::MISSING_SERVING_ORIGIN);
@@ -277,8 +336,12 @@ pub(crate) fn request(plan: &Plan, f: &exact_plan::FetchesRow) -> Checked<String
             !plan.mutation_failures.is_empty() || queued(plan),
             ",{cause:'refused'}",
         );
+        // A refused address stays as it is.
+        let whole = crate::resource::optional(makes_dots(plan, f), || {
+            format!("if(path==={REFUSED})return path;")
+        });
         url = format!(
-            "((path)=>{{const origin=globalThis.origin;if(!origin?.startsWith('https://')&&!origin?.startsWith('http://'))throw Error({message}{cause});return new URL(origin+path).href}})({url})"
+            "((path)=>{{const origin=globalThis.origin;if(!origin?.startsWith('https://')&&!origin?.startsWith('http://'))throw Error({message}{cause});{whole}return new URL(origin+path).href}})({url})"
         );
     }
     Ok(format!(

@@ -409,6 +409,8 @@ pub(crate) use crate::events::dataset;
 
 #[path = "data_names.rs"]
 mod data_names;
+#[path = "href_guard.rs"]
+pub(crate) mod href_guard;
 pub(crate) use data_names::{data_name, ACTIVE_SITE_WORD};
 
 #[path = "paint_parts.rs"]
@@ -1094,12 +1096,12 @@ pub(crate) fn expression_scoped(
     }
     let mut out = expression(plan, code, id, value, tag, ns)?;
     if id == PropId::Href
-        && crate::routes::may_refuse_href(plan, code, value)
+        && href_guard::may_refuse(plan, code, value)
         && serde_json::from_str::<String>(value).is_err()
     {
         let routed = ns == super::nodes::HTML && crate::routes::enabled(plan);
         plan.facts.live_rows.borrow_mut().clears_href = true;
-        out = crate::routes::guard_href(plan, site, code, routed, out);
+        out = href_guard::guard(plan, site, code, routed, out);
     }
     if id == PropId::Destructive && tag == "button" && destructive::has_local_color(plan, site) {
         out.push_str(",'data-exact-own-ink':''");

@@ -20,7 +20,7 @@ use crate::projection::props::artwork::{pressed, Pressed};
 use crate::route_loading::{holding, PANES};
 use crate::{census::Census, plan::Plan, resource, view_texts};
 use exact_kernel_style::PropId;
-use exact_plan::RoutesRow;
+use exact_plan::{BindingKind, Opcode, RoutesRow};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -60,6 +60,8 @@ fn runtime(
     drawings: Pressed,
     checkbox: bool,
     controls: crate::control::ModuleControls,
+    // A field can open with a value that the document lacks.
+    opens_filled: bool,
     media: bool,
     groups: &BTreeMap<&str, Vec<&str>>,
     cooperative: bool,
@@ -179,6 +181,15 @@ fn runtime(
             "{unclicked}const first=held[0]?.[1];if(first){{put(first);if(first.end>=0)r._log.length=first.end;}}"
         )
     });
+    let select = pick(
+        controls.select,
+        "n.options?([...n.options].find(o=>o.defaultSelected)??n.options[0])?.value??'':",
+    );
+    let check = pick(checkbox, "n.type==='checkbox'?n.value:");
+    let printed = format!("[n,{select}{check}n.defaultValue,n.defaultChecked]");
+    let fields = controls.input || controls.textarea || controls.select;
+    // Only an edit made before the first press goes over the value that a field opens with.
+    let untouched = !media && fields && opens_filled;
     // `n` stands in the control whose action it runs. A submit button also runs its form's. Some
     // controls take a press through a listener and have no `onclick`, so `others` names them.
     let (late, waits) = if late.iter().all(String::is_empty) {
@@ -224,7 +235,7 @@ fn runtime(
             "r.removeEventListener('click',door,true);{unsubmit}door.held=null;{press}",
             "{complete}{rewind}{after}{redrawn}{early}",
             "let last{initial};for(const[n,values{event}]of held){{{unclicked}put(values,last);last=values;{send}{closed}if(n.isConnected&&r.contains(n)&&!{blocked}{waits}){submit}{arrow}n.{click};}}",
-            "if(last)put(now,last);{finish}}},error=>{{regionOpening=null;throw error;}});}}"
+            "if({pressed})put(now,last);{finish}}},error=>{{regionOpening=null;throw error;}});}}"
         ),
         // A view is there once its texts are. The failure names the file that did not arrive.
         held_texts = pick(texts.is_some(), "let regionTexts;"),
@@ -267,14 +278,17 @@ fn runtime(
         ),
         send = pick(media, "if(e?.call)e();else "),
         // The first snapshot was restored before activation. Keep any writes its actions made.
-        initial = pick(media, "=first"),
+        initial = choose(media, "=first", pick(untouched, "=printed")),
+        // Without a press the activation has delivered the edits itself.
+        pressed = choose(untouched, "held.length", "last"),
         // A press can precede the markup for some fields. Their later edits
         // belong only to snapshots taken after those fields arrived.
-        complete = optional(controls.input || controls.textarea || controls.select, || {
-            let select = pick(controls.select,
-                "n.options?([...n.options].find(o=>o.defaultSelected)??n.options[0])?.value??'':");
-            let check = pick(checkbox, "n.type==='checkbox'?n.value:");
-            format!("for(const[,values]of held)while(values.length<now.length){{const[n]=now[values.length];values.push([n,{select}{check}n.defaultValue,n.defaultChecked])}}")
+        complete = optional(fields, || {
+            if untouched {
+                format!("const printed=now.map(([n])=>{printed});for(const[,values]of held)values.push(...printed.slice(values.length));")
+            } else {
+                format!("for(const[,values]of held)while(values.length<now.length){{const[n]=now[values.length];values.push({printed})}}")
+            }
         }),
         rewind = rewind,
         unclicked = pick(!media, unclicked),
@@ -797,6 +811,21 @@ fn select_parts<'a>(
     Ok(super::data_library::splice(source, 0..source.len(), &points, &cuts).into())
 }
 
+/// Whether a field can open with a value that the document lacks.
+fn opens_filled(plan: &Plan) -> bool {
+    let fills = |kind, id| {
+        kind == BindingKind::Prop && [PropId::Value as u16, PropId::Checked as u16].contains(&id)
+    };
+    (plan.bindings.iter().filter(|b| fills(b.kind, b.id)))
+        .flat_map(|b| crate::active::access(plan, b.expr, Opcode::LoadSlot))
+        .any(|id| {
+            let slot = &plan.slots[id as usize];
+            slot.persist
+                || plan.router.is_some_and(|router| router.0 == id)
+                || !exact_plan::bytecode::is_literal(plan, plan.code(slot.init))
+        })
+}
+
 /// Splits every document whose activation was emitted in module form. A route whose
 /// documents emitted different activations keeps them inline, bound to their own script.
 pub(crate) fn split(
@@ -1055,6 +1084,7 @@ pub(crate) fn split(
         drawings,
         checkbox,
         controls,
+        opens_filled(plan),
         media,
         &groups,
         cooperative,

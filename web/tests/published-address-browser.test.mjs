@@ -1033,7 +1033,7 @@ component App:
   }, [], {}, browser);
 }
 
-published('URL validation still rejects an unsafe turn inside a guarded href', 'href-validation', `routes nav:
+published('URL validation clears an unsafe address inside a guarded href', 'href-validation', `routes nav:
   home "/"
   chat "/chat/:id"
 component App:
@@ -1049,6 +1049,176 @@ component App:
       text id testId="id"
 `, '/', async page => {
   await press(page, 'Change');
-  expect(await page.getByTestId('chat').getAttribute('href')).toBe('/chat/first');
-  expect(await page.getByTestId('id').textContent()).toBe('first');
+  expect(await page.getByTestId('chat').getAttribute('href')).toBe(null);
+  expect(await page.getByTestId('id').textContent()).toBe('javascript:abc');
+});
+
+published('a refused address in an answer leaves the other rows in place', 'answer-addresses', `routes nav:
+  home "/" render=build
+  notfound render=build
+source sites() -> string[]:
+  url "https://site.example/sites"
+component App:
+  resource rows = sites() as shape string[] else empty()
+  view:
+    column:
+      head canonical=(match first(rows) { case some(site) => site, case none => "/" })
+      for site in rows key=site:
+        link href=site testId="row":
+          image site alt=""
+          text site
+        link "Copy" href=site.toString() testId="copy"
+        link "Under" href=("/" + site.toString()) testId="under"
+        link "Edit" href=("/" + encodeURIComponent(site) + "/edit") testId="edit"
+      text top(nav).url testId="address"
+`, null, async (page, mode, html) => {
+  const warnings = [];
+  page.on('console', message => message.type() === 'warning' && warnings.push(message.text()));
+  const sites = ['javascript:alert(1)', '/.//other.example/a', '/fine', 'bad\n', ''];
+  await page.route('https://site.example/**', route => route.fulfill({status: 404}));
+  await page.route('https://site.example/', route => route.fulfill({contentType: 'text/html', body: html}));
+  await page.route('https://site.example/sites', route => route.fulfill({json: sites}));
+  await page.goto('https://site.example/');
+  await page.getByText('/fine', {exact: true}).waitFor();
+  expect(await rows(page)).toEqual(sites);
+  const read = (tag, name) => page.locator(tag).evaluateAll((nodes, name) => nodes.map(n => n.getAttribute(name)), name);
+  for (const link of ['row', 'copy']) expect(await read(`[data-testid="${link}"]`, 'href')).toEqual([null, null, '/fine', null, '']);
+  expect(await read('[data-testid="under"]', 'href')).toEqual(['/javascript%3Aalert%281%29', null, null, null, '/']);
+  expect((await read('[data-testid="edit"]', 'href')).at(-1)).toBe(null);
+  expect(await read('link[rel=canonical]', 'href')).toEqual([]);
+  expect(await read('img', 'src')).toEqual(['', '/.//other.example/a', '/fine', '', '']);
+  expect(warnings.some(text => text.startsWith('Unset canonical'))).toBe(mode === 'development');
+});
+
+published('a refused canonical address takes its tag away in a page without links', 'canonical-alone', `component App:
+  state site = "/one"
+  action edit(value: string):
+    site = value
+  view:
+    column:
+      head canonical=site
+      input value=site input=edit aria-label="Site"
+      text site testId="site"
+`, '/', async page => {
+  const tag = () => page.locator('link[rel=canonical]').evaluateAll(nodes => nodes.map(n => n.getAttribute('href')));
+  for (const [site, href] of [['javascript:alert(1)', []], ['/two', ['/two']]]) {
+    await page.getByLabel('Site').fill(site);
+    await page.getByTestId('site').getByText(site, {exact: true}).waitFor();
+    expect(await tag()).toEqual(href);
+  }
+});
+
+published('a refused address in a long list clears only its own link', 'long-list-addresses', `routes nav:
+  home "/" render=build
+  page "/:id"
+source sites() -> string[]:
+  url "https://site.example/sites"
+component App:
+  resource rows = sites() as shape string[] else empty()
+  view:
+    column height=400:
+      list virtualized=true height=300 estimated-item-height=30:
+        for site in rows key=site:
+          row height=30:
+            link href=site testId="row":
+              text site
+            link "Page" href=("/" + encodeURIComponent(site)) testId="page"
+`, null, async (page, mode, html) => {
+  const sites = ['/fine', 'javascript:alert(1)', '..', '/last', ...Array.from({length: 40}, (_, i) => '/more/' + i)];
+  await page.route('https://site.example/', route => route.fulfill({contentType: 'text/html', body: html}));
+  await page.route('https://site.example/sites', route => route.fulfill({json: sites}));
+  await page.goto('https://site.example/');
+  await page.getByText('/last', {exact: true}).waitFor();
+  const read = name => page.getByTestId(name).evaluateAll(nodes => nodes.slice(0, 4).map(n => n.getAttribute('href')));
+  expect(await read('row')).toEqual(['/fine', null, '..', '/last']);
+  // A parameter of a route takes no slash and no dot segment.
+  expect(await read('page')).toEqual([null, '/javascript%3Aalert%281%29', null, null]);
+});
+
+published('an error beside the address of a canonical link still cancels the turn', 'canonical-error', `component App:
+  state n = 1
+  action more:
+    n = n + 1
+  view:
+    column:
+      head canonical=\`/count/\${n.toFixed(1)}\`
+      button "More" press=more
+      text \`\${n}\` testId="n"
+`, '/', async page => {
+  await page.evaluate(() => { Number.prototype.toFixed = () => { throw Error('broken'); }; });
+  await press(page, 'More');
+  expect(await page.getByTestId('n').textContent()).toBe('1');
+  expect(await page.locator('link[rel=canonical]').getAttribute('href')).toBe('/count/1.0');
+});
+
+published('a press before its module arrives keeps a stored field', 'early-stored', `routes nav:
+  home "/" render=build
+  notfound render=build
+source add(a: string) -> string:
+  url "https://site.example/add"
+  method "POST"
+component App:
+  state kept = "" persist
+  mutation added as shape string
+  action save(value: string):
+    kept = value
+  action send_it:
+    send added = add("a")
+  action follow(url: string):
+    nav = go(nav, url)
+  view:
+    main navigationKey=\`\${top(nav).id}\` navigate=follow:
+      input value=kept input=save aria-label="Kept"
+      button "Send" press=send_it
+      text (match added { case some(v) => v, case none => "" }) testId="added"
+`, '/', async page => {
+  await page.route('https://site.example/**', route => route.fulfill({
+    headers: {'access-control-allow-origin': '*', 'access-control-allow-headers': '*'}, json: 'sent'}));
+  const field = page.getByLabel('Kept');
+  await field.fill('words');
+  await page.reload();
+  expect(await field.inputValue()).toBe('words');
+  const open = Promise.withResolvers();
+  await page.route('**/regions/**', async route => { await open.promise; await route.continue(); });
+  await page.reload({waitUntil: 'commit'});
+  await press(page, 'Send');
+  open.resolve();
+  await page.getByText('sent').waitFor();
+  expect(await field.inputValue()).toBe('words');
+});
+
+published('a field keeps what an action gave it when its module arrives', 'early-written', `routes nav:
+  home "/" render=build
+  notfound render=build
+source add(a: string) -> string:
+  url "https://site.example/add"
+  method "POST"
+component App:
+  state stored = "" persist
+  state name = ""
+  mutation added as shape string
+  action save(value: string):
+    stored = value
+  action edit(value: string):
+    name = value
+    stored = "new name"
+  action send_it:
+    send added = add("a")
+  action follow(url: string):
+    nav = go(nav, url)
+  view:
+    main navigationKey=\`\${top(nav).id}\` navigate=follow:
+      input value=name input=edit aria-label="Name"
+      input value=stored input=save aria-label="Stored"
+      button "Send" press=send_it
+      text (match added { case some(v) => v, case none => "" })
+`, '/', async page => {
+  const open = Promise.withResolvers();
+  await page.route('**/regions/**', async route => { await open.promise; await route.continue(); });
+  await page.reload({waitUntil: 'commit'});
+  await page.getByLabel('Stored').fill('words');
+  await page.getByLabel('Name').fill('Ann');
+  open.resolve();
+  await page.waitForFunction(() => Object.values(localStorage).length);
+  expect(await page.getByLabel('Stored').inputValue()).toBe('new name');
 });

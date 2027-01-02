@@ -551,6 +551,85 @@ component App:
   }
 }, 120000);
 
+test('an argument cannot move a request to another path', async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-dot-segments-'));
+  let browser;
+  try {
+    writeFileSync(resolve(dir, 'app.json'), '{"app":{"id":"com.example.dots","name":"Dots"}}');
+    writeFileSync(resolve(dir, 'app.contract'), `api shop:
+  url "https://shop.example/v1"
+  source read(id: string) -> string:
+    get "/items/{id}"
+  source drop(id: string) -> string:
+    delete "/items/{id}"
+source own(id: string) -> string:
+  origin serving
+  url "/api/{id}"
+source near(id: string) -> string:
+  url "https://shop.example/v1/./old/../near/{id}"
+source feed(server: string, id: string) -> string:
+  url "{server}/feed/{id}"
+  live
+source pair(a: string, b: string) -> string:
+  url "https://shop.example/v1/pair/{a}{b}"
+source coded(id: string) -> string:
+  url "https://shop.example/v1/coded/%2e{id}"
+
+component App:
+  state id = ""
+  state asked = ""
+  resource item = shop.read(asked) when asked != "" as shape string else empty()
+  resource mine = own(asked) when asked != "" as shape string else empty()
+  resource beside = near(asked) when asked != "" as shape string else empty()
+  resource fed = feed("https://shop.example", asked) when asked != "" as shape string else empty()
+  resource paired = pair("", asked) when asked != "" as shape string else empty()
+  resource coded = coded(asked) when asked != "" as shape string else empty()
+  mutation dropped as shape string
+  action edit(value: string):
+    id = value
+  action ask:
+    asked = id
+  action remove:
+    send dropped = shop.drop(id)
+  view:
+    column:
+      input value=id input=edit testId="id" aria-label="Item"
+      button "Read" press=ask testId="read"
+      button "Drop" press=remove testId="drop"
+      text (failed(item) ? "failed" : item) testId="item"
+      text (failed(mine) ? "failed" : mine) testId="mine"
+      text (failed(beside) ? "failed" : beside) testId="beside"
+      text (failed(fed) ? "failed" : fed) testId="fed"
+      text (failed(paired) ? "failed" : paired) testId="paired"
+      text (failed(coded) ? "failed" : coded) testId="coded"
+      text (failed(dropped) ? "failed" : (match dropped { case some(v) => v, case none => "" })) testId="dropped"
+`);
+    browser = await suiteBrowser(process.env.EXACT_SOURCES_BROWSER);
+    const page = await publishedPage(dir, resolve(dir, 'site'), browser), sent = [];
+    await page.route(/shop\.example|\/api/, route => {
+      const request = route.request(), {pathname} = new URL(request.url());
+      const headers = {'access-control-allow-origin': '*', 'access-control-allow-methods': '*'};
+      if (request.method() !== 'OPTIONS') sent.push(request.method() + ' ' + pathname);
+      return route.fulfill({headers, json: pathname});
+    });
+    for (const [id, item] of [['..', null], ['.', null], ['...', '...'], ['../a', '..%2Fa']]) {
+      const path = '/v1/items/' + item, api = '/api/' + item, near = '/v1/near/' + item, feed = '/feed/' + item;
+      const pair = '/v1/pair/' + item, coded = '/v1/coded/%2e' + (id === '..' ? id : item);
+      const shown = {item: path, dropped: path, mine: api, beside: near, fed: feed, paired: pair, coded};
+      sent.length = 0;
+      await page.getByTestId('id').fill(id);
+      await page.getByTestId('read').click();
+      await page.getByTestId('drop').click();
+      for (const [name, text] of Object.entries(shown)) await until(() => page.getByTestId(name).textContent(), text.endsWith('null') ? 'failed' : text);
+      // A live source asks again on its own.
+      expect([...new Set(sent)].toSorted(), id).toEqual(item ? ['DELETE ' + path, 'GET ' + api, 'GET ' + feed, 'GET ' + path, 'GET ' + near, 'GET ' + pair, 'GET ' + coded].toSorted() : id === '..' ? ['GET ' + coded] : []);
+    }
+  } finally {
+    await browser?.close();
+    rmSync(dir, {recursive: true, force: true});
+  }
+}, 120000);
+
 // The long list selects the page's short form for writes without resources.
 test('a write without resources or a failure handler reports a wrong server and keeps the turn', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-write-server-'));
@@ -597,6 +676,65 @@ component App:
     rmSync(dir, {recursive: true, force: true});
   }
 }, 120000);
+
+test('a dot segment fails only its write in an app that keeps one', async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-kept-dots-'));
+  let browser;
+  try {
+    writeFileSync(resolve(dir, 'app.json'), '{"app":{"id":"com.example.orders","name":"Orders"}}');
+    writeFileSync(resolve(dir, 'app.contract'), `source buy(id: string) -> string:
+  method "POST"
+  url "https://shop.example/items/{id}/{operation}"
+source drop(id: string) -> string:
+  method "DELETE"
+  url "https://shop.example/items/{id}"
+component App:
+  state id = ""
+  state presses = 0
+  mutation bought as shape string
+    keep 5m
+  mutation dropped as shape string
+  action edit(value: string):
+    id = value
+  action buyNow:
+    presses = presses + 1
+    send bought = buy(id)
+  action dropNow:
+    presses = presses + 1
+    send dropped = drop(id)
+  view:
+    column:
+      input value=id input=edit testId="id" aria-label="Item"
+      button "Buy" press=buyNow testId="buy"
+      button "Drop" press=dropNow testId="drop"
+      text \`\${presses}\` testId="presses"
+      text (pending(bought) ? "pending" : failed(bought) ? "failed" : (match bought { case some(v) => v, case none => "" })) testId="bought"
+      text (pending(dropped) ? "pending" : failed(dropped) ? "failed" : (match dropped { case some(v) => v, case none => "" })) testId="dropped"
+`);
+    browser = await suiteBrowser(process.env.EXACT_SOURCES_BROWSER);
+    const page = await publishedPage(dir, resolve(dir, 'site'), browser), sent = [], errors = [];
+    // WebKit logs a request that it refuses, and Playwright reports that log as an error.
+    page.on('pageerror', error => error.message === 'due to access control checks.' || errors.push(error.message));
+    await page.route('https://shop.example/**', route => {
+      const headers = {'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*'};
+      if (route.request().method() !== 'OPTIONS') sent.push(route.request().method() + ' ' + new URL(route.request().url()).pathname.split('/', 3).join('/'));
+      return route.fulfill({headers, json: 'done'});
+    });
+    for (const [n, [id, shown]] of [['..', 'failed'], ['a', 'done'], ['.', 'failed']].entries()) {
+      await page.getByTestId('id').fill(id);
+      for (const [i, [button, text]] of [['buy', 'bought'], ['drop', 'dropped']].entries()) {
+        await page.getByTestId(button).click();
+        expect(await page.getByTestId('presses').textContent(), id).toBe(String(2 * n + i + 1));
+        await until(() => page.getByTestId(text).textContent(), shown);
+      }
+    }
+    expect(sent).toEqual(['POST /items/a', 'DELETE /items/a']);
+    expect(errors).toEqual([]);
+  } finally {
+    await browser?.close();
+    rmSync(dir, {recursive: true, force: true});
+  }
+}, 30000);
 
 for (const mode of ['keep', 'queue keep', 'queue']) test('an invalid server fails only its write with ' + mode, async () => {
   const kept = mode.includes('keep'), queue = mode.includes('queue');

@@ -120,6 +120,27 @@ pub fn expand(template: &str, mut fill: impl FnMut(Part<'_>) -> Option<String>) 
     Some(out)
 }
 
+/// Whether arguments can make a dot segment. `text` names the parameters whose argument can hold
+/// dots. Any argument can be empty.
+pub fn may_resolve_away(template: &str, text: impl Fn(&str) -> bool) -> bool {
+    const DOTS: char = '\u{1}';
+    const OTHER: char = '\u{2}';
+    let url = expand(template, |part| {
+        Some(match part {
+            Part::Param(name) if text(name) => DOTS.into(),
+            Part::Param(_) => OTHER.into(),
+            Part::Secret(_) => "0".into(),
+        })
+    });
+    let url = url.unwrap_or_default();
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    path.split('/').any(|segment| {
+        let own = segment.replace([DOTS, OTHER], "");
+        own.len() < segment.len()
+            && (exact_plan::resolves_away("", &own) || own.is_empty() && segment.contains(DOTS))
+    })
+}
+
 /// The argument of parameter `name` as text, by position in `names`.
 pub fn argument(names: &[&str], args: &[Value], name: &str) -> Option<String> {
     let i = names.iter().position(|n| *n == name)?;
@@ -174,6 +195,35 @@ mod tests {
             Some("https://x.test/s?q=a%20b&n=52.5&b=true")
         );
         assert_eq!(expand("Bearer {secret:t}", |_| None), None);
+    }
+
+    #[test]
+    fn an_argument_makes_no_dot_segment() {
+        let item = "https://x.test/v1/items/{id}?q={q}";
+        for (id, refused) in [("..", true), (".", true), ("...", false), ("../a", false)] {
+            let url = expand(item, |_| Some(encode(id))).unwrap();
+            assert_eq!(exact_plan::resolves_away(item, &url), refused, "{url}");
+        }
+        for (template, open) in [
+            (item, true),
+            ("https://x.test/{a}{b}/c", true),
+            ("https://x.test/.{a}", true),
+            ("https://x.test/items/{id}.json", false),
+            ("https://x.test/items?id={id}", false),
+        ] {
+            assert_eq!(may_resolve_away(template, |_| true), open, "{template}");
+        }
+        for (template, open) in [
+            (item, false),
+            ("https://x.test/{a}{b}/c", true),
+            ("https://x.test/{b}{a}{b}", true),
+            ("https://x.test/.{b}", true),
+            ("https://x.test/%2e{b}", true),
+            ("https://x.test/{b}{b}", false),
+        ] {
+            let dots = |name: &str| name == "a";
+            assert_eq!(may_resolve_away(template, dots), open, "{template}");
+        }
     }
 
     #[test]

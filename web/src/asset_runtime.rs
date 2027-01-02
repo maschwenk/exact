@@ -29,11 +29,13 @@ fn asset_runtime(plan: &Plan, guard: fn(&[&str]) -> String, name: &str, blob: bo
     let picked = crate::modules::shows_picked(plan);
     if picked || (name == "$mediaAssets" && crate::modules::plays_clips(plan)) {
         base = base.replacen("(s){", "(s){s=r._picked?.get(s)??s;", 1);
-        if picked && plan.facts.development {
-            let remedy =
-                "URL. For a picked file, return path: URL.createObjectURL(file) from pickFiles'";
-            base = base.replacen("URL'", remedy, 1);
-        }
+    }
+    if plan.facts.development {
+        let what = choose(name == "$mediaAssets", "media src", "imageSource");
+        let file = ". For a picked file, return path: URL.createObjectURL(file) from pickFiles";
+        let needs = "needs http, https or a relative browser URL";
+        let report = format!("console.warn('{what} {needs}{}',s);", pick(picked, file));
+        base = base.replacen("return '';", &format!("{{{report}return '';}}"), 1);
     }
     if plan.facts.asset_urls.is_empty() {
         return base;

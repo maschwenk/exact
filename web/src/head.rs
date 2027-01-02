@@ -142,7 +142,16 @@ pub(crate) fn expression(
                 url
             }
         } else {
-            rows.href(&value)
+            // A refused address of a row or a visit leaves the rest of the page in place.
+            let url = rows.href(&value);
+            let report = pick(
+                plan.facts.development,
+                "console.warn('Unset canonical',String(e.reason??e));",
+            );
+            let trap = crate::projection::props::href_guard::trap(true);
+            format!(
+                "(()=>{{try{{return {url}}}catch(e){{if({trap})throw e;{report}return null}}}})()"
+            )
         })
     }
 }

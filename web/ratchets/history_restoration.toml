@@ -39,4 +39,6 @@ raw = 69183
 # Back to a recorded visit, a dialog that opens again with its page and the menu column: +126
 # Brotli bytes.
 # The page that a `reset` opens takes the focus: +4 Brotli bytes.
-brotli = 17125
+# The router refuses an address that resolves to `//`, which names another site: +36
+# Brotli bytes.
+brotli = 17161
