@@ -189,6 +189,7 @@ fn edit(entry: &str) -> super::Edit {
         key: super::Projection {
             inputs: [0; 32],
             requirements: [0; 32],
+            details: Default::default(),
             files: 1,
         },
         entry: entry.into(),
@@ -376,10 +377,7 @@ fn any_other_change_builds_the_whole_site() {
     assert!(!app.build().1);
 }
 
-#[test]
-fn a_new_module_requirement_rechecks_both_plans() {
-    let page = PAGE.to_owned()
-        + r#"      Card(busy=false)
+const CARD: &str = r#"      Card(busy=false)
 component Card(busy: bool):
   view:
     if busy:
@@ -387,6 +385,90 @@ component Card(busy: bool):
     else:
       text "Ready"
 "#;
+
+#[test]
+fn a_provider_keeps_its_asset_address_across_typescript_edits() {
+    const ASSET: &str = "assets/data/item.txt";
+    const PROVIDER: &str = "modules/viewer/web/index.mjs";
+    const VIEW: &str = r#"import { moduleURL } from "exact:modules";
+export const roster = {"viewer-view": {view: class {
+  constructor({element}) { element.title = moduleURL("assets/data/item.txt"); }
+}}};
+"#;
+    let manifest = r#"{"app":{"id":"org.exact.fixture.edit","name":"Edit"},"modules":["app-sources"],"packages":["local/viewer"],"assets":["assets/data"]}"#;
+    let page =
+        format!("use viewer-view from \"local/viewer\"\n{PAGE}      viewer-view height=60\n{CARD}");
+    let mut app = App::new(manifest, &page, &greet("Hello"));
+    for dir in ["modules/viewer/web", "assets/data"] {
+        fs::create_dir_all(app.temp.path().join("app").join(dir)).unwrap();
+    }
+    app.write(
+        "modules/viewer/module.contract",
+        "module:\n  view viewer-view:\n    prop label: string = \"\"\n",
+    );
+    app.write(PROVIDER, VIEW);
+    app.write(ASSET, "one");
+
+    let addresses = |files: &Files, contents: &str| {
+        let path = |prefix: &str, suffix: &str| {
+            let mut paths = files
+                .keys()
+                .filter(|p| p.starts_with(prefix) && p.ends_with(suffix));
+            let name = paths.next().unwrap();
+            assert!(paths.next().is_none());
+            name.clone()
+        };
+        let provider = path("exact-pkg/local/viewer/", ".mjs");
+        let asset = path("exact-app-modules/", ASSET);
+        assert_eq!(files[&asset], contents.as_bytes());
+        let script = std::str::from_utf8(&files[&provider]).unwrap();
+        assert!(script.contains(asset.strip_suffix(ASSET).unwrap()));
+        (provider, asset)
+    };
+    let (first, _) = app.built(None);
+    let original = addresses(&first, "one");
+    assert_eq!(app.session.publication_work().1, 2);
+    for word in ["Welcome", "Hello"] {
+        app.write("app.ts", &greet(word));
+        let (files, reused) = app.build();
+        assert_eq!(addresses(&files, "one"), original);
+        assert_eq!(files == first, word == "Hello");
+        assert!(reused);
+        assert_eq!(app.session.publication_work().1, 2);
+    }
+    app.write(ASSET, "two");
+    let (files, reused) = app.build();
+    let changed = addresses(&files, "two");
+    assert_ne!(changed.0, original.0);
+    assert_ne!(changed.1, original.1);
+    assert!(!reused);
+    assert_eq!(app.session.publication_work().1, 4);
+
+    app.write(PROVIDER, &VIEW.replace("element.title", "element.id"));
+    let (files, reused) = app.build();
+    let edited = addresses(&files, "two");
+    assert_ne!(edited.0, changed.0);
+    assert_eq!(edited.1, changed.1);
+    assert!(!reused);
+    assert_eq!(app.session.publication_work().1, 6);
+}
+
+#[test]
+fn progress_names_a_changed_provider_even_when_another_loader_stays() {
+    let mut modules = super::Modules::default();
+    let requirements =
+        |modules: &super::Modules| super::details(modules, &Default::default(), false);
+    modules.loaders.insert("app".into(), String::new());
+    modules.loaders.insert("local/viewer".into(), "one".into());
+    let before = requirements(&modules);
+    modules.loaders.insert("local/viewer".into(), "two".into());
+    let after = requirements(&modules);
+    assert_eq!(super::changed(&before, &after), Some("loader local/viewer"));
+}
+
+#[test]
+fn a_new_module_requirement_rechecks_both_plans() {
+    let page = PAGE.to_owned() + CARD;
     let mut app = App::new(BUNDLED, &page, &greet("Hello"));
     app.built(None);
     assert_eq!(app.session.publication_work().1, 2);

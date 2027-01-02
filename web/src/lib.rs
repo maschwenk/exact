@@ -534,19 +534,20 @@ fn prepare_inner(
         module_reads_strings |= path.starts_with(&strings) || resolved.starts_with(&strings);
         Ok(resolved)
     };
-    modules::Modules::init(manifest, &mut plan, map, app, census, &mut assets, observe)?;
-    for (file, bytes) in &assets {
+    let bundle =
+        modules::Modules::init(manifest, &mut plan, map, app, census, &mut assets, observe)?;
+    for (file, bytes) in assets.iter().chain(&bundle) {
         if let Some(path) = file.strip_prefix("exact-app-modules/") {
             let own = format!("modules/web/{path}");
             let listed = path.starts_with("assets/") && !app.join(&own).exists();
             let name = if listed { path.into() } else { own };
-            if census.modules.bundled_app_ts {
+            if bundle.contains_key(file) {
                 module_inputs.insert(name.clone());
             }
             external_inputs.insert(name, bytes.clone());
         }
     }
-    census.modules.address(&mut assets);
+    census.modules.address(&mut assets, bundle);
     plan.facts.modules = census.modules.clone();
     let decodes = image_decoder::selected(&plan);
     if decodes {

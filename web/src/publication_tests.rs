@@ -1066,7 +1066,7 @@ fn scripts_that_import_one_another_move_together() {
         .chain(["exact-app-modules/work.mjs"])
         .map(|path| (path.to_owned(), path.into()))
         .collect();
-    modules.address(&mut assets);
+    modules.address(&mut assets, Default::default());
     for (name, path) in &modules.loaders {
         assert!(assets.contains_key(path), "{name}: {path}");
     }

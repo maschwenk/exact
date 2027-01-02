@@ -23,6 +23,7 @@ pub(crate) struct Module {
     files: Files,
     /// What the documents can know of the module, without its address.
     facts: String,
+    details: Details,
 }
 
 impl Module {
@@ -51,10 +52,14 @@ impl Module {
             return None;
         };
         let facts = format!("{modules:?}{app:?}{calls}");
+        let details = contract_syntax::progress::asked()
+            .then(|| details(&modules, &app, calls))
+            .unwrap_or_default();
         files.contains_key(&entry).then_some(Self {
             entry,
             files,
             facts,
+            details,
         })
     }
 
@@ -88,6 +93,7 @@ impl Module {
                 inputs: digest.finalize().into(),
                 requirements: Sha256::digest(self.facts.as_bytes()).into(),
                 files: self.files.len(),
+                details: self.details,
             },
             entry: self.entry,
             module: self.files,
@@ -100,6 +106,39 @@ struct Projection {
     inputs: [u8; 32],
     requirements: [u8; 32],
     files: usize,
+    details: Details,
+}
+
+/// Progress names the first changed requirement without retaining its value or
+/// letting the choice to report progress affect reuse.
+type Details = BTreeMap<String, [u8; 32]>;
+
+fn details(modules: &Modules, app: &AppModule, calls: bool) -> Details {
+    let mut fields = Details::new();
+    let mut record = |name, value: &serde_json::Value| {
+        fields.insert(name, Sha256::digest(value.to_string()).into());
+    };
+    let facts = serde_json::json!({"modules": modules, "app": app});
+    for group in ["modules", "app"] {
+        for (field, value) in facts[group].as_object().unwrap() {
+            if field == "loaders" {
+                for (package, path) in value.as_object().unwrap() {
+                    record(format!("loader {package}"), path);
+                }
+            } else {
+                record(format!("{group}.{field}"), value);
+            }
+        }
+    }
+    record("stateless calls".into(), &calls.into());
+    fields
+}
+
+fn changed<'a>(old: &'a Details, new: &'a Details) -> Option<&'a str> {
+    old.keys()
+        .chain(new.keys())
+        .find(|key| old.get(*key) != new.get(*key))
+        .map(String::as_str)
 }
 
 /// What a build has read when it could still take the last site.
@@ -197,15 +236,17 @@ impl Cache {
         } else {
             self.last.as_deref().map(|last| &last.edit.key)
         };
+        let requirement;
         let reason = match (edit, last) {
             (None, _) => "no reusable data module",
             (_, None) => "no previous projection",
-            (Some(edit), Some(last)) if last.inputs != edit.key.inputs => "plan or inputs changed",
-            (Some(edit), Some(last))
-                if last.requirements != edit.key.requirements || last.files != edit.key.files =>
-            {
-                "module requirements changed"
+            (Some(edit), Some(last)) if last.requirements != edit.key.requirements => {
+                let name = changed(&last.details, &edit.key.details).unwrap_or("module");
+                requirement = format!("{name} changed");
+                &requirement
             }
+            (Some(edit), Some(last)) if last.files != edit.key.files => "module file count changed",
+            (Some(edit), Some(last)) if last.inputs != edit.key.inputs => "plan or inputs changed",
             _ => return edit,
         };
         projection(omitted, "project", reason);
@@ -357,8 +398,9 @@ fn projection(omitted: bool, action: &str, reason: &str) {
     use contract_syntax::progress;
     if progress::asked() {
         let plan = if omitted { "omitted" } else { "selected" };
+        let reason = serde_json::to_string(reason).unwrap();
         progress::write(&format!(
-            r#""boundary":"web_projection","plan":"{plan}","action":"{action}","reason":"{reason}""#
+            r#""boundary":"web_projection","plan":"{plan}","action":"{action}","reason":{reason}"#
         ));
     }
 }

@@ -28,6 +28,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+type Files = BTreeMap<String, Vec<u8>>;
+
 /// Standard packages whose streams a page can read.
 const STREAMS: [&str; 3] = [device::PACKAGE_ID, media::PACKAGE_ID, NOTIFICATIONS];
 
@@ -160,6 +162,8 @@ impl Modules {
         !self.views.is_empty()
     }
 
+    /// Return the generated app.ts files separately. A local provider can name the
+    /// files of modules/web and listed assets, even when the page loads app.ts.
     pub(crate) fn init(
         manifest: &Value,
         plan: &mut Plan,
@@ -168,7 +172,7 @@ impl Modules {
         census: &mut crate::census::Census,
         assets: &mut BTreeMap<String, Vec<u8>>,
         resolve: &mut ResolveInput,
-    ) -> Result<(), Box<exact_diag::Diagnostic>> {
+    ) -> Result<Files, Box<exact_diag::Diagnostic>> {
         let copy_text = grant_lines(manifest)
             .any(|line| line.split_whitespace().next() == Some("clipboard.write"))
             && crate::commands::reaches_command(plan, "copyText")
@@ -195,14 +199,15 @@ impl Modules {
                 .iter()
                 .any(|h| matches!(h.event, EventKind::Drop | EventKind::Paste))
         {
-            return Ok(());
+            return Ok(Files::new());
         }
+        let mut bundle = Files::new();
         let mut modules = Self::read(
             manifest,
             plan,
             map,
             app,
-            assets,
+            (assets, &mut bundle),
             resolve,
             census.app_bundle.as_mut(),
         )
@@ -216,7 +221,7 @@ impl Modules {
         modules.copies = copy_text;
         plan.facts.modules = modules.clone();
         census.modules = modules;
-        Ok(())
+        Ok(bundle)
     }
 
     fn read(
@@ -224,7 +229,7 @@ impl Modules {
         plan: &Plan,
         map: &contract::SourceMap,
         app: &Path,
-        assets: &mut BTreeMap<String, Vec<u8>>,
+        (assets, bundle): (&mut Files, &mut Files),
         resolve: &mut ResolveInput,
         app_bundle: Option<&mut exact_js_ts_build::AppBundleCache>,
     ) -> Result<Self, Refused> {
@@ -619,7 +624,7 @@ impl Modules {
                     }
                 }
                 for (name, bytes) in files {
-                    assets.insert(format!("exact-app-modules/{name}"), bytes);
+                    bundle.insert(format!("{APP_FILES}{name}"), bytes);
                 }
                 modules.bundled_app_ts = true;
                 loaders.insert("app".into(), "exact-app-modules/index.mjs".into());
@@ -770,7 +775,7 @@ impl Modules {
         // The packages of the SDK run under the policy. Without an entry of the app's own, its
         // files are the workers of a provider, which the page's policy does not govern.
         let workers = modules.workers;
-        let beyond_policy = assets.iter().any(|(path, js)| {
+        let beyond_policy = assets.iter().chain(bundle.iter()).any(|(path, js)| {
             let page = path.starts_with("exact-pkg/local/") && !split::generated(path)
                 || providers.contains(path)
                 || path.starts_with(APP_FILES) && loaders.contains_key("app");
@@ -805,8 +810,11 @@ impl Modules {
 
     /// Two apps can share an origin, and a page can outlive its release. Give each script an
     /// address that changes with its bytes. Files that import one another move together.
-    pub(crate) fn address(&mut self, assets: &mut BTreeMap<String, Vec<u8>>) {
+    pub(crate) fn address(&mut self, assets: &mut Files, mut bundle: Files) {
         let mut moved = BTreeMap::new();
+        if self.bundled_app_ts {
+            moved.insert(APP_FILES.to_owned(), move_directory(&mut bundle, APP_FILES));
+        }
         for path in self.loaders.values_mut() {
             // A local package has its digest already.
             if path.starts_with("exact-pkg/local/") {
@@ -819,9 +827,12 @@ impl Modules {
             *path = format!("{to}{file}");
         }
         // Without an entry of its own, `modules/web` can still hold files that a provider names.
-        if !moved.contains_key(APP_FILES) && assets.keys().any(|name| name.starts_with(APP_FILES)) {
+        if (self.bundled_app_ts || !moved.contains_key(APP_FILES))
+            && assets.keys().any(|name| name.starts_with(APP_FILES))
+        {
             move_directory(assets, APP_FILES);
         }
+        assets.extend(bundle);
     }
 
     /// The app's web module, the entries of its packages and the scripts that they import
