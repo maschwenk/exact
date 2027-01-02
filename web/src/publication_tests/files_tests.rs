@@ -353,7 +353,7 @@ fn a_failed_link_still_writes_the_page() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("index.html");
     let missing = dir.path().join("missing.html");
-    crate::output::write_artifact(&path, b"page", Some(&missing)).unwrap();
+    crate::output::write_artifact(&path, &[b"page"], Some(&missing)).unwrap();
     assert_eq!(std::fs::read(path).unwrap(), b"page");
 }
 

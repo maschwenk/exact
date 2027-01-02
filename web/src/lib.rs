@@ -127,6 +127,7 @@ pub(crate) mod projection;
 pub(crate) mod provenance;
 mod provisional;
 pub use provisional::{Listen, Provisional};
+mod inline_scripts;
 mod read_atoms;
 #[cfg(test)]
 #[path = "../tests/support/record-index.rs"]
@@ -709,7 +710,7 @@ fn prepare_inner(
                 preparing.end(|| work.check(tools));
                 return Ok(site);
             }
-            let witness = witness::build_witness_for_files(&compiled, &site.files, &hash);
+            let witness = witness::build_witness_for_files(&compiled, (&site.files).into(), &hash);
             preparing.end(|| work.site(tools, site.files.len()));
             return Ok(Prepared {
                 plan: encoded_plan,
@@ -1007,6 +1008,8 @@ fn prepare_inner(
         baked_stack,
         control_sides,
         drops_documents,
+        parts_scripts: publishes && inline_scripts::part(census),
+        scripts: Default::default(),
     };
     if page_data::enabled(&plan, &shared) {
         census.own_resources();
@@ -1065,6 +1068,7 @@ fn prepare_inner(
         region_links,
         mut activations,
         mut modules,
+        mut inline,
         region_scripts,
         long_list_hints,
         tx_docs,
@@ -1088,6 +1092,7 @@ fn prepare_inner(
         &mut files,
         &mut activations,
         &mut modules,
+        &mut inline,
     )?;
     plan.facts.replies.publish(&mut files);
     if split_shell && census.shell_codec.is_none() {
@@ -1109,7 +1114,7 @@ fn prepare_inner(
     views.end(|| {
         let views = ("views", document_files.len());
         let activations = ("activations", activations.len());
-        let bytes = ("bytes", files.values().map(Vec::len).sum());
+        let bytes = ("bytes", inline_scripts::held(&files, &inline, &modules));
         [views, activations, bytes, workers, made, took, wait, held]
     });
     let regions = phase_for(progress, "web_regions", || {
@@ -1138,21 +1143,22 @@ fn prepare_inner(
             &mut import_map,
         )?
     };
-    drop(modules);
+    modules.clear();
     regions.end(|| {
         [
             ("files", files.len()),
             ("scripted", split.scripted.len()),
-            ("bytes", files.values().map(Vec::len).sum()),
+            ("bytes", inline_scripts::held(&files, &inline, &modules)),
         ]
     });
     let document_count = document_files.len();
     let documents = phase_for(progress, "web_documents", || {
         [("documents", document_count)]
     });
-    tx_lazy::maybe_wrap_documents(&plan, options, census, &document_files, &mut files);
+    let docs = &document_files;
+    tx_lazy::maybe_wrap_documents(&plan, options, census, docs, &mut files, &mut inline);
     if publishes {
-        startup_modules::request(&plan, &routes, &mut files);
+        startup_modules::request(&plan, &routes, &mut files, &mut inline);
     }
     // A cold shell can mount its first mask from a sibling template.
     if let Some(retry) = split.file_mask {
@@ -1183,7 +1189,8 @@ fn prepare_inner(
         }
         if let Some(script) = tabs {
             let range = import_map.get_mut(file).map(|(range, _)| range);
-            tab_keys::emit(bytes, options.fragment.as_deref(), script, range);
+            let place = inline.get_mut(file);
+            tab_keys::emit(bytes, options.fragment.as_deref(), script, range, place);
         }
         if census.map_in_head {
             if let Some((range, _)) = import_map.remove(file) {
@@ -1222,7 +1229,7 @@ fn prepare_inner(
         &plan,
         census,
         &split,
-        &files,
+        inline_scripts::Site::new(&files, &inline),
         &import_map,
         &collected.head_sources,
     )
@@ -1307,6 +1314,7 @@ fn prepare_inner(
     )?;
     offline::finish(
         &mut files,
+        &inline,
         &collected.fingerprints,
         &offline.unwrap_or_default(),
         app,
@@ -1314,7 +1322,7 @@ fn prepare_inner(
         deployment.as_ref().map(|d| d.editor.as_str()),
     )
     .map_err(input_error("Correct the list in app.json"))?;
-    let files = files;
+    let site = inline_scripts::Site::new(&files, &inline);
     // Include generated sidecars and assets in the final overlap check.
     let names = files
         .keys()
@@ -1335,7 +1343,7 @@ fn prepare_inner(
             route_loading::shell(&plan, &files, regions, wrote, &app_rules)
         } else {
             let blocked = || route_loading::blocked(&plan, split, &app_rules);
-            route_loading::read(&plan, &routes, &files, map.wrote_notfound(), blocked)
+            route_loading::read(&plan, &routes, site, map.wrote_notfound(), blocked)
                 .map_err(|why| refusal(diagnostic::STATIC, why, "Restore the route table"))?
         };
         if !census.check_only {
@@ -1347,14 +1355,14 @@ fn prepare_inner(
     };
     OpenStage::Publish.report(options, census)?;
     let lowering_witness =
-        (!census.check_only).then(|| witness::build_witness_for_files(&compiled, &files, &hash));
+        (!census.check_only).then(|| witness::build_witness_for_files(&compiled, site, &hash));
     let server = (census.prepare_requests.is_some())
         .then(|| {
             request::Server::from_publication(
                 &plan,
                 census,
                 &shared,
-                &files,
+                site,
                 openers,
                 request_keys,
                 request_row_paths,
@@ -1374,7 +1382,7 @@ fn prepare_inner(
             Some(
                 chunk_api::policies(
                     &docs,
-                    &files,
+                    site,
                     &import_map,
                     false,
                     plan.facts.links_wasm(),
@@ -1390,7 +1398,7 @@ fn prepare_inner(
     let reader_policies = if needs_reader_policy {
         let docs = document_files.into_iter().collect::<Vec<_>>();
         let head = &collected.head_sources;
-        let rows = chunk_api::reader_policies(&docs, &files, &import_map, &plan, manifest, head)
+        let rows = chunk_api::reader_policies(&docs, site, &import_map, &plan, manifest, head)
             .map_err(|why| refusal(diagnostic::STATIC, why, "Restore the standalone reader"))?;
         // A split shell with a reader has one policy, recorded under both names.
         if let Some(regions) = &mut census.regions {
@@ -1419,6 +1427,7 @@ fn prepare_inner(
         warnings,
         layout_warnings: Vec::new(),
         files,
+        inline,
         plan: encoded_plan,
         assets: collected.fingerprints,
         inputs_sha256: hash,
@@ -1437,7 +1446,7 @@ fn prepare_inner(
         [
             ("documents", document_count),
             ("files", prepared.files.len()),
-            ("bytes", prepared.files.values().map(Vec::len).sum()),
+            ("bytes", prepared.held()),
         ]
     });
     Ok(prepared)

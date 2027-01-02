@@ -368,7 +368,10 @@ fn publish(
                     .cloned()
             });
             #[cfg(test)]
-            crate::unbound_tests::check(&prepared.files);
+            crate::unbound_tests::check(crate::inline_scripts::Site::new(
+                &prepared.files,
+                &prepared.inline,
+            ));
             let packing = contract_syntax::progress::phase("web_assets", || {
                 [
                     ("files", prepared.files.len()),
@@ -384,6 +387,7 @@ fn publish(
                 output::publish_recorded(
                     &options.out,
                     prepared.files,
+                    &prepared.inline,
                     prepared.receipt,
                     &mut prepared.assets,
                     measure,

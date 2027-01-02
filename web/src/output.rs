@@ -474,6 +474,7 @@ pub(crate) fn publish_with_measure(
     publish_recorded(
         out,
         files,
+        &Default::default(),
         None,
         &mut Default::default(),
         measure,
@@ -667,16 +668,18 @@ pub(crate) fn emit_plan(out: &Path, plan: &[u8]) -> Result<(), Box<Diagnostic>> 
     Ok(())
 }
 
-fn write_artifact(path: &Path, bytes: &[u8], duplicate: Option<&Path>) -> std::io::Result<()> {
+fn write_artifact(path: &Path, pieces: &[&[u8]], duplicate: Option<&Path>) -> std::io::Result<()> {
     if duplicate.is_some_and(|first| std::fs::hard_link(first, path).is_ok()) {
         return Ok(());
     }
-    std::fs::File::create_new(path)?.write_all(bytes)
+    let mut file = std::fs::File::create_new(path)?;
+    pieces.iter().try_for_each(|piece| file.write_all(piece))
 }
 
 pub(crate) fn publish_recorded(
     out: &Path,
     files: BTreeMap<String, Vec<u8>>,
+    inline: &crate::inline_scripts::Inline,
     receipt: Option<crate::build_record::Receipt>,
     assets: &mut crate::assets::Cache,
     measure: Measure,
@@ -688,6 +691,7 @@ pub(crate) fn publish_recorded(
         .flat_map(|asset| &mut asset.files)
         .map(|file| (file.path.clone(), file))
         .collect();
+    let site = crate::inline_scripts::Site::new(&files, inline);
     let names: BTreeSet<_> = files.keys().chain(assets.keys()).cloned().collect();
     let mut keys = BTreeMap::new();
 
@@ -737,14 +741,15 @@ pub(crate) fn publish_recorded(
     // ExactBrotli runs in parallel across distinct digests while RawOnly
     // skips Brotli compression altogether (`LLP 1243.001` D1).
     let mut revisions: BTreeMap<&str, String> = BTreeMap::new();
-    let mut distinct_blobs: BTreeMap<String, &[u8]> = BTreeMap::new();
-    for (name, bytes) in &files {
+    let mut distinct_blobs = BTreeMap::new();
+    for name in files.keys() {
+        let pieces = site.pieces(name).expect("a listed file");
         let revision = assets.get(name).map_or_else(
-            || format!("{:x}", Sha256::digest(bytes)),
+            || crate::inline_scripts::digest(&pieces),
             |asset| asset.digest.clone(),
         );
         if measure == Measure::ExactBrotli {
-            distinct_blobs.entry(revision.clone()).or_insert(bytes);
+            distinct_blobs.entry(revision.clone()).or_insert(pieces);
         }
         revisions.insert(name, revision);
     }
@@ -774,7 +779,7 @@ pub(crate) fn publish_recorded(
         };
         let published = out.join(name);
         let asset = assets.get_mut(name);
-        let (raw, brotli, revision) = if let Some(bytes) = files.get(name) {
+        let (raw, brotli, revision) = if let Some(pieces) = site.pieces(name) {
             let revision = revisions
                 .remove(name.as_str())
                 .expect("precomputed revision for in-memory file");
@@ -784,12 +789,14 @@ pub(crate) fn publish_recorded(
             let duplicate =
                 if census.dev_site.is_some() && name.ends_with(".html") && asset.is_none() {
                     let first = pages.entry(revision.clone()).or_insert(name);
-                    (*first != name && files[*first] == *bytes).then(|| stage.path().join(*first))
+                    (*first != name && site.pieces(first).as_ref() == Some(&pieces))
+                        .then(|| stage.path().join(*first))
                 } else {
                     None
                 };
-            write_artifact(&path, bytes, duplicate.as_deref()).map_err(write_refusal)?;
-            (bytes.len() as u64, brotli, revision)
+            write_artifact(&path, &pieces, duplicate.as_deref()).map_err(write_refusal)?;
+            let bytes: usize = pieces.iter().map(|piece| piece.len()).sum();
+            (bytes as u64, brotli, revision)
         } else {
             let asset = asset
                 .as_ref()
@@ -823,7 +830,7 @@ pub(crate) fn publish_recorded(
     let digests = artifacts.iter().map(|a| a.revision.clone());
     let digests = names.iter().cloned().zip(digests).collect();
     let private = server
-        .map(|server| server.stage(parent, &digests, &files))
+        .map(|server| server.stage(parent, &digests, site))
         .transpose()?;
     let mut receipt = receipt
         .map(|r| r.stage(out, stage.path(), digests))
