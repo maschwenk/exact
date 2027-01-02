@@ -13,6 +13,7 @@ use std::{
 };
 
 use exact_engine_carrier::contents;
+use exact_library_build::Language;
 use exact_module_schema::local::{linked, variant::selected};
 
 #[cfg(target_os = "macos")]
@@ -268,7 +269,7 @@ pub struct InputWatch {
     seen: Snapshot,
     scratch: Snapshot,
     watch_ios: bool,
-    web_scripts: Option<Box<WebScripts>>,
+    web_inputs: Option<Box<WebInputs>>,
     scripts: Option<Box<exact_js_ts_build::calls::WatchInputs>>,
     ts_imports: Option<Vec<(PathBuf, Option<Stamp>)>>,
     data: Option<Data>,
@@ -360,7 +361,7 @@ impl InputWatch {
             surface_path,
             readers: BTreeMap::new(),
             watch_ios: false,
-            web_scripts: None,
+            web_inputs: None,
             scripts: None,
             ts_imports: None,
             data: None,
@@ -441,10 +442,10 @@ impl InputWatch {
         // A file that was written again with the same contents replaces nothing.
         let data = self.data.as_ref().map(Data::read);
         let mut edits = self.differing(data.as_ref());
-        // A save can introduce an import. Only this build knows which scripts it read.
+        // A save can introduce an import. Only this build knows which files it read.
         if let Some(paths) = web.filter(|_| self.web_only() && !edits.is_empty()) {
-            if let Some(scripts) = WebScripts::new(&self.root, paths) {
-                edits.retain(|path| scripts.uses(&self.root, path));
+            if let Some(inputs) = WebInputs::new(&self.root, paths) {
+                edits.retain(|path| inputs.uses(&self.root, path));
             }
         }
         let newer = edits.iter().any(|path| {
@@ -691,22 +692,22 @@ impl InputWatch {
 
     pub fn observe(&mut self, target: SourceTarget, paths: Vec<PathBuf>, complete: bool) {
         if matches!(target, SourceTarget::Web) {
-            self.web_scripts = complete
-                .then(|| WebScripts::new(&self.root, &paths))
+            self.web_inputs = complete
+                .then(|| WebInputs::new(&self.root, &paths))
                 .flatten();
         }
         self.observe_since(target, paths, complete, self.captured);
     }
 
-    /// The running check can read scripts that the build did not, so until it ends a change to any
-    /// script counts.
+    /// The running check can read files that the build did not, so until it ends a change to any
+    /// watched file counts.
     pub(super) fn expect_more_scripts(&mut self) {
-        self.web_scripts = None;
+        self.web_inputs = None;
     }
 
     /// Follow what the build of the page and the check that `started` after it have read.
     pub(super) fn observe_checked(&mut self, paths: Vec<PathBuf>, started: SystemTime) {
-        self.web_scripts = WebScripts::new(&self.root, &paths);
+        self.web_inputs = WebInputs::new(&self.root, &paths);
         self.observe_since(SourceTarget::Web, paths, true, started);
     }
 
@@ -828,11 +829,11 @@ impl InputWatch {
             }
             std::mem::swap(&mut self.seen, &mut self.scratch);
             self.refresh_contents(changed.as_mut());
-            // Keep the pre-build stamps even for unused scripts. A concurrent edit
-            // can make one of them an import while this build is running.
+            // Keep the pre-build stamps even for unused files. A concurrent edit
+            // can make one of them an input while this build is running.
             if self.web_only() {
-                if let (Some(edits), Some(scripts)) = (&mut changed, &self.web_scripts) {
-                    edits.retain(|path| scripts.uses(&self.root, path));
+                if let (Some(edits), Some(inputs)) = (&mut changed, &self.web_inputs) {
+                    edits.retain(|path| inputs.uses(&self.root, path));
                 }
             }
             // A lookup without a pre-build stamp needs a catch-up. Prefer a save in the same scan.
@@ -977,48 +978,79 @@ pub(super) fn changed(_meta: &fs::Metadata) -> Option<SystemTime> {
     None
 }
 
-/// The publisher reports TypeScript resolution, including unsuccessful probes.
-/// Other inputs can come from whole directories, independently of imports.
-pub(super) struct WebScripts(BTreeSet<PathBuf>);
+/// Outside the folders listed below, the web build reports its lookups for these extensions,
+/// including missing files.
+const NAMED: &[&str] = &[
+    "aac", "avif", "csv", "gif", "ico", "jpeg", "jpg", "js", "json", "m4a", "markdown", "md",
+    "mov", "mp3", "mp4", "ogg", "otf", "pdf", "png", "py", "sh", "svg", "ts", "ttf", "txt", "wav",
+    "webm", "webp", "woff", "woff2", "yaml", "yml",
+];
 
-impl WebScripts {
+/// Which files of the app decide its site, from what the publisher reported. A file of another kind
+/// counts, because a needless build is better than a stale site.
+pub(super) struct WebInputs {
+    reported: BTreeSet<PathBuf>,
+    /// The folders that the build lists, and a file that it always looks for.
+    folders: Vec<PathBuf>,
+}
+
+impl WebInputs {
+    /// `None` if every file counts.
     pub(super) fn new<'a>(
         root: &Path,
         paths: impl IntoIterator<Item = &'a PathBuf>,
     ) -> Option<Box<Self>> {
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(root.join("app.json")).ok()?).ok()?;
-        if manifest.get("before_build").is_some() {
+        // A variant can replace any of these fields.
+        let manifest = contract::Manifest::read(root).ok().filter(|m| m.declared)?;
+        let manifest = manifest.json;
+        // A command, build script or macro can read any file, even an unimported script.
+        // The Rust evaluator runs in another process, so its crate need not appear in paths.
+        if manifest.get("before_build").is_some()
+            || manifest.get("surfaces").is_some()
+            || manifest.pointer("/rust/module/package").is_some()
+        {
             return None;
         }
-        let mut scripts = BTreeSet::new();
+        let mut reported = BTreeSet::new();
         for path in paths {
-            // The publisher could not find every script.
-            if path == root {
+            let compiles = path.file_name().is_some_and(|name| {
+                name == "Cargo.toml" || Language::ALL.iter().any(|lang| name == lang.file_name())
+            });
+            // The publisher reports the root when it could not find every script.
+            if compiles || path == root {
                 return None;
             }
-            if path.extension() == Some(OsStr::new("ts")) {
-                scripts.insert(path.clone());
-                if let Ok(target) = path.canonicalize() {
-                    scripts.insert(target);
-                }
-            }
+            reported.extend(path.canonicalize());
+            reported.insert(path.clone());
         }
-        Some(Box::new(Self(scripts)))
+        let worlds = manifest["web_worlds"].as_object().into_iter().flatten();
+        let worlds = worlds.map(|(_, row)| &row["dir"]);
+        let assets = [&manifest["assets"], &manifest["host"]["web"]["assets"]];
+        let assets = assets.into_iter().filter_map(|list| list.as_array());
+        let known = ["modules", "strings", contract::SURFACE_ARGUMENTS_FILE];
+        let mut folders: Vec<_> = known.iter().map(|name| root.join(name)).collect();
+        for path in assets.flatten().chain(worlds).filter_map(|p| p.as_str()) {
+            let path = root.join(path);
+            folders.push(path.canonicalize().unwrap_or(path));
+        }
+        Some(Box::new(Self { reported, folders }))
     }
 
     pub(super) fn uses(&self, root: &Path, path: &Path) -> bool {
-        if path.extension() != Some(OsStr::new("ts")) || self.0.contains(path) {
-            return true;
-        }
-        let Ok(relative) = path.strip_prefix(root) else {
-            return true;
+        let kind = path.extension().and_then(OsStr::to_str).unwrap_or_default();
+        let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        let top = path.parent() == Some(root);
+        // The compiler, the bundler and the installer look for some names on their own.
+        let known = match kind {
+            "contract" => !name.ends_with(".test.contract"),
+            "ts" => top && name == "app.ts" || name.ends_with(".d.ts"),
+            "json" => top || name == "package.json" || name.starts_with("tsconfig"),
+            _ => !NAMED.contains(&kind),
         };
-        // Module diagnostics and asset publication enumerate these trees.
-        relative.starts_with("modules")
-            || relative.starts_with("assets")
-            || relative == Path::new("app.ts")
-            || path.to_string_lossy().ends_with(".d.ts")
+        known
+            || self.reported.contains(path)
+            || self.folders.iter().any(|folder| path.starts_with(folder))
+            || !path.starts_with(root)
             || path.is_symlink()
     }
 }

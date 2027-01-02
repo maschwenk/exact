@@ -506,6 +506,33 @@ at once and prints `from the last run`. It builds the app behind it and reloads
 the page only if the result differs. After an edit, or with another value for a
 setting in `app.json`, the first page waits for the build.
 
+You can keep notes and benchmark results in the app's folder. For example,
+editing an unused `benches/results.md`, `src/item.test.contract` or
+`dist/bundle.js` keeps the last site ready for the next start. A running
+web preview skips the build for the same edits.
+
+This applies to files with these lowercase endings when the last build
+neither read them nor looked for them. A missing file counts as a lookup
+because creating it can change which file an import loads.
+
+- `.md`, `.markdown`, `.txt`, `.pdf`, `.csv`, `.json`, `.yaml`, `.yml`
+- `.test.contract`, `.ts`, `.js`, `.py`, `.sh`
+- `.avif`, `.gif`, `.ico`, `.jpeg`, `.jpg`, `.png`, `.svg`, `.webp`
+- `.aac`, `.m4a`, `.mov`, `.mp3`, `.mp4`, `.ogg`, `.wav`, `.webm`
+- `.otf`, `.ttf`, `.woff`, `.woff2`
+
+Some files can affect the build without an import. The preview still builds
+after an edit to any of these files.
+
+- Files under `modules/`, `strings/` or a path listed in `app.json` under
+  `assets`, `host.web.assets` or the `dir` of a `web_worlds` entry
+- `app.ts`, TypeScript declarations, JSON files at the app root,
+  `package.json`, `tsconfig*.json` and links
+
+A `before_build` command, a build script or a macro can read any file.
+With `before_build` or compiled app code, including `rust.module.package`,
+every watched file counts, even a script that nothing imports.
+
 ### Edit a translation while the page runs
 
 Run `exact dev web` in the [texts example](../apps/web-fixture/texts) with
