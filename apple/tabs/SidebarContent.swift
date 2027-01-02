@@ -84,16 +84,16 @@ private final class SidebarContent {
   }
 
   var shown: Bool {
-    guard #available(iOS 18.0, *), let tabs, tabs.mode == .tabSidebar,
-      tabs.traitCollection.horizontalSizeClass == .regular, !tabs.sidebar.isHidden,
+    guard #available(iOS 18.0, *), let tabs, showsTabSidebar(tabs),
+      tabs.traitCollection.horizontalSizeClass == .regular,
       let view = tabs.viewIfLoaded, view.window != nil, !view.isHidden
     else { return false }
     return true
   }
 
-  func visibility() {
+  func visibility(mountsChanged: Bool = false) {
     let hidden = !shown
-    var changed = false
+    var changed = mountsChanged
     for pane in panes.values where pane.view.isHidden != hidden {
       changed = true
       if hidden { pane.view.endEditing(true) }
@@ -135,7 +135,8 @@ private final class SidebarContent {
 
 @available(iOS 18.0, *)
 @MainActor func observeSidebarContent(_ host: SessionView, _ tabs: UITabBarController) {
-  guard tabs.traitCollection.userInterfaceIdiom == .pad else { return }
+  if #unavailable(iOS 27), tabs.traitCollection.userInterfaceIdiom != .pad { return }
+  tabs.sidebar.delegate = host
   tabs.registerForTraitChanges([UITraitHorizontalSizeClass.self]) {
     [weak host] (controller: UITabBarController, _: UITraitCollection) in
     guard let host, let content = SidebarContent.installed(host), content.tabs === controller else {
@@ -145,7 +146,11 @@ private final class SidebarContent {
   }
 }
 
-// A phone or an older OS has no sidebar container. Keep these roots out of the page.
+@MainActor func refreshSidebarContent(_ host: SessionView, _ tabs: UITabBarController) {
+  guard let bar = TabBarHost.attached(to: host), bar.tabController === tabs else { return }
+  syncSidebarContent(host, tabs, bar.barNode)
+}
+
 @MainActor func skipSidebarMount(_ host: SessionView, _ id: UInt32) -> Bool {
   guard let content = SidebarContent.installed(host), !content.unavailable.isEmpty,
     let scene = host.snapshot
@@ -195,7 +200,7 @@ private final class SidebarContent {
         guard let row: ExactSceneTabBarItem = scene.row(id, .tabbaritem), row.bar == bar,
           let slot = SidebarSlot(rawValue: row.flags), next[slot] == nil, let node = scene.node(id)
         else { continue }
-        guard #available(iOS 18, *), tabs.traitCollection.userInterfaceIdiom == .pad else {
+        guard #available(iOS 18, *), canHostTabSidebar(tabs) else {
           unavailable.insert(id)
           continue
         }
@@ -233,9 +238,8 @@ private final class SidebarContent {
     oldTabs.sidebar.bottomBarView = nil
     if oldTabs !== tabs { oldTabs.sidebar.delegate = nil }
   }
-  if let scene = host.snapshot, host.session != nil,
-    !moved.isEmpty || !previous.isEmpty || !added.isEmpty
-  {
+  let mountsChanged = !moved.isEmpty || !previous.isEmpty || !added.isEmpty
+  if mountsChanged, let scene = host.snapshot, host.session != nil {
     var views: [ObjectIdentifier: UIView] = [:]
     var layers: [ObjectIdentifier: CALayer] = [:]
     func mount(_ id: UInt32, subtree: Bool = false) {
@@ -255,7 +259,7 @@ private final class SidebarContent {
     tabs.sidebar.delegate = host
     content.configure(tabs, scene)
   }
-  content.visibility()
+  content.visibility(mountsChanged: mountsChanged)
 }
 
 @MainActor func syncSidebarVisibility(_ host: SessionView) {

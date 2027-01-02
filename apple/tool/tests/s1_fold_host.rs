@@ -243,6 +243,7 @@ fn fold_host_probe(harness: &str, expected: Option<&str>) {
         concat!(
             include_str!("../../panes/TabSidebar.swift"),
             include_str!("../../tabs/SidebarDelegate.swift"),
+            include_str!("../../tabs/SidebarPlacement.swift"),
             include_str!("../../swift/ControllerBar.swift")
         )
     } else {
@@ -303,7 +304,7 @@ fn fold_host_probe(harness: &str, expected: Option<&str>) {
     fs::write(&harness_path, stale).unwrap();
     let remount_bin = tmp.path().join("scroll_remount");
     compile(&fold_path, &remount_bin);
-    fs::write(&harness_path, harness).unwrap();
+    fs::write(&harness_path, &harness).unwrap();
 
     let seed = |file: &Path, source: &str, name: &str, target: &str, replacement: &str| {
         let changed = source.replace(target, replacement);
@@ -508,6 +509,16 @@ fn fold_host_probe(harness: &str, expected: Option<&str>) {
     ] {
         let path = seed(&classes_path, classes, name, target, replacement);
         inline_seeds.push((path, message, false, None));
+    }
+    if hinge {
+        let path = seed(
+            &harness_path,
+            &harness,
+            "phone_sidebar",
+            "if sample != 0 { return sample == 2 }",
+            "if sample != 0 { return false }",
+        );
+        inline_seeds.push((path, "missing phone sidebar width", false, None));
     }
     let viewport_seeds = fold_seeds::viewport_seeds(&viewport_seed);
     let animated = fold_seeds::animated_scroll_seeds(&viewport_seed);

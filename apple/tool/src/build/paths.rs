@@ -50,7 +50,7 @@ pub(super) fn sdk_version(sdk: &str) -> Result<(u32, u32)> {
 }
 
 /// Swift files that name declarations of iOS 27, with the first SDK that has them.
-const SDK_SOURCES: [(&str, (u32, u32)); 9] = [
+const SDK_SOURCES: [(&str, (u32, u32)); 10] = [
     ("fold/BarGuide", (27, 2)),
     ("panes/ReservedRegions", (27, 1)),
     ("panes/TabSidebar", (27, 0)),
@@ -58,6 +58,7 @@ const SDK_SOURCES: [(&str, (u32, u32)); 9] = [
     ("swift/ControllerBar", (27, 1)),
     ("swift/SheetPlacement", (27, 0)),
     ("tabs/SeparateTab", (27, 0)),
+    ("tabs/SidebarPlacement", (27, 0)),
     ("tool/tests/navigation/WalkBars", (27, 1)),
     ("tool/tests/navigation/WalkSheet", (27, 0)),
 ];
@@ -73,6 +74,19 @@ pub(super) fn sdk_readers(
 ) -> Result<()> {
     sources.sdk_swift(hooks.tab_placement, "tabs/SeparateTab", sdk)?;
     sources.sdk_swift(hooks.live_routes(), "swift/SheetPlacement", sdk)?;
+    let linked = |name: &str| sources.iter().any(|path| path.ends_with(name));
+    let adaptive = linked("tabs/SidebarTabs.swift");
+    let samples = linked("panes/TabSidebar.swift");
+    // A display change can withdraw the sidebar without changing the page's insets.
+    if adaptive && !samples && linked("panes/AdjacentBar.swift") {
+        sources.sdk_swift(true, "panes/TabSidebar", sdk)?;
+    }
+    sources.sidebar_delegate(
+        sources
+            .iter()
+            .any(|p| p.ends_with("panes/TabSidebar.swift")),
+    );
+    sources.sdk_swift(adaptive || samples, "tabs/SidebarPlacement", sdk)?;
     if !sdk.is_empty()
         && sources
             .iter()

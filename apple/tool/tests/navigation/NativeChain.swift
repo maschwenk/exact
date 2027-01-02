@@ -298,6 +298,15 @@ extension FoldHostProbeMain {
           && guide.insets.top == Float(max(0, rect.minY - tabs.view.bounds.minY)),
         "wrong tab guide")
     }
+    if hasHingeSDK {
+      tabs.traitOverrides.userInterfaceIdiom = .phone
+      tabs.view.updateTraitsIfNeeded()
+      tabs.sidebar.isHidden = false
+      var phone = ExactNativeBand()
+      phone.sidebar_available = 2
+      readAdjacentBar(child, &phone, guide: nil) { $0 === child ? captured : nil }
+      check(phone.bar_side == 2 && phone.bar_width == 98, "missing phone sidebar width")
+    }
   }
 
   private static func verifyOpposingInsets() {

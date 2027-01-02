@@ -33,8 +33,7 @@ pub(super) fn admit(
     })
 }
 
-/// The directory, under a product's own, that its session archive is built in, and the
-/// cfg that selects the core in it. The catalogue shares the cfg for fixed text.
+/// A product builds its session here. The fixed-text catalogue shares the core cfg.
 pub(super) const DIRECTORY: &str = "rust-core";
 const DIRECTORY_TIER2: &str = "rust-core-tier2";
 const DYNAMIC_DIRECTORY: &str = "rust-core-dynamic";
@@ -311,6 +310,7 @@ fn rustflags(plan: &CoreArchivePlan, linkage: Linkage) -> Vec<&'static str> {
             (plan.back_display, "exact_back_display"),
             (plan.uikit.tab_placement, "exact_tab_placement"),
             (plan.uikit.tab_customization, "exact_tab_customization"),
+            (plan.uikit.tab_accessory, "exact_tab_accessory"),
             (plan.uikit.sidebar_content, "exact_sidebar_content"),
             (plan.uikit.compact_tabs, "exact_compact_tabs"),
             (plan.uikit.bar_customization, "exact_bar_customization"),
@@ -411,6 +411,7 @@ pub(super) fn ios_dynamic_recipe(
         (true, "exact_back_display"),
         (true, "exact_tab_placement"),
         (true, "exact_tab_customization"),
+        (true, "exact_tab_accessory"),
         (true, "exact_sidebar_content"),
         (true, "exact_compact_tabs"),
         (true, "exact_bar_customization"),
@@ -619,6 +620,7 @@ pub struct UIKitFeatures {
     pub(super) remote_tab_icons: bool,
     pub(super) tab_placement: bool,
     pub(super) tab_customization: bool,
+    pub(super) tab_accessory: bool,
     pub(super) sidebar_content: bool,
     pub(super) compact_tabs: bool,
     pub(super) positions: bool,
@@ -1024,6 +1026,7 @@ impl CoreArchivePlan {
         self.file_photos = hooks.file_photos;
         self.uikit.tab_placement = hooks.tab_placement;
         self.uikit.tab_customization = hooks.tab_customization;
+        self.uikit.tab_accessory = hooks.tab_accessory;
         self.uikit.sidebar_content = hooks.sidebar_content;
         self.uikit.compact_tabs = hooks.compact_tabs;
         self.mac_file_drops = hooks.file_drops;
@@ -1130,8 +1133,7 @@ impl CoreArchivePlan {
     }
 }
 
-/// Build the exact `cargo rustc` arguments for a single Apple Core-product staticlib
-/// archive (`session`, `shown`, `inputs`, or `transport`), shared by iOS and macOS (`P11`).
+/// iOS and macOS share this `cargo rustc` recipe for each static archive (P11).
 pub fn core_archive_recipe(
     directory: &str,
     plan: &CoreArchivePlan,
@@ -1151,9 +1153,8 @@ pub fn core_archive_recipe(
     Ok(args)
 }
 
-/// Both archives use these flags. [`host_cfgs`] holds the ordinary archive's extra flags.
-/// The engine behind a collection already has those parts or the app's check refuses
-/// them beside a collection.
+/// Both archives use these flags. A collection already has the parts selected by
+/// [`host_cfgs`] or the app's check refuses them alongside the collection.
 pub(super) fn plan_cfgs(plan: &CoreArchivePlan) -> impl Iterator<Item = &'static str> {
     let mac = plan.appkit_host;
     let pan_updates = !mac && (plan.uikit.pan_updates || plan.development);
@@ -1351,9 +1352,8 @@ fn host_cfgs(plan: &CoreArchivePlan, linkage: Linkage) -> impl Iterator<Item = &
     ])
 }
 
-/// Compile one Apple Core-product staticlib archive for `plan` (e.g. `aarch64-apple-darwin`
-/// on macOS) and return the path Cargo emitted (`LLP 1252` D1.2, `P11`). A macOS development
-/// archive without `links_source` opens any plan (`LLP 1252` D1.3).
+/// Build one static library and return its path (LLP 1252 D1.2, P11).
+/// A macOS development archive without `links_source` opens any plan (D1.3).
 pub fn build_target_core_archive(
     out: &Path,
     plan: &CoreArchivePlan,

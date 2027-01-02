@@ -823,19 +823,30 @@ const SIDEBAR_PROBE_SWIFT: &str = concat!(
     include_str!("../../../tabs/SidebarDelegate.swift"),
     include_str!("../../../tabs/SidebarVisibility.swift"),
     include_str!("../../../tabs/SidebarContent.swift"),
+    include_str!("../../../tabs/TabPresentation.swift"),
     include_str!("SidebarProbe.swift"),
 );
 
 /// Runs a probe that prints `<word>_PASSED`, and sees it refuse each edit of `(name, old, new,
 /// failure)`.
 fn check_seeded(probe: &str, word: &str, seeds: &[(&str, &str, &str, &str)]) {
-    let tab_src = tab_bar_source();
+    let mut tab_src = tab_bar_source();
+    if word == "SIDEBAR" {
+        tab_src.push_str(concat!(
+            "\n#if compiler(>=6.4)\n",
+            include_str!("../../../tabs/SidebarPlacement.swift"),
+            "#endif\n"
+        ));
+    }
     let tmp = tempfile::tempdir().unwrap();
     let compile = |tabs: &str, probe: &str, name: &str| {
         let mut defines = vec!["NAVIGATION", "NATIVE_HINTS"];
         if word == "COMPACT" {
             defines.push("COMPACT");
             defines.push("TEST_IDENTIFIERS");
+        }
+        if word == "ACCESSORY" {
+            defines.push("TAB_ACCESSORY");
         }
         if word == "SIDEBAR" {
             defines.push("TEST_IDENTIFIERS");
@@ -879,6 +890,9 @@ fn check_seeded(probe: &str, word: &str, seeds: &[(&str, &str, &str, &str)]) {
         String::from_utf8_lossy(&res.stderr)
     );
     for (name, bin, failure) in seeded {
+        if name.starts_with("placement-") && !stdout.contains("PLACEMENT_AVAILABLE") {
+            continue;
+        }
         if name.starts_with("column-") && stdout.contains("COLUMN_UNAVAILABLE") {
             continue;
         }
@@ -889,6 +903,34 @@ fn check_seeded(probe: &str, word: &str, seeds: &[(&str, &str, &str, &str)]) {
             "seed {name}: {stderr}"
         );
     }
+}
+
+#[test]
+fn tab_accessory_reports_only_the_current_capsule() {
+    check_seeded(
+        include_str!("TabAccessoryProbe.swift"),
+        "ACCESSORY",
+        &[
+            (
+                "width",
+                "sample.width = Float(bounds.width)",
+                "sample.width = 0",
+                "wrong capsule report",
+            ),
+            (
+                "generation",
+                "host.snapshot?.node(owner.node)?.generation == owner.generation,",
+                "",
+                "reported retired generation",
+            ),
+            (
+                "release",
+                "(accessoryWrapper as? TabAccessoryLayout)?.withdraw()",
+                "",
+                "missing withdrawal",
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -905,6 +947,36 @@ fn sidebar_tabs_keep_their_stacks_when_other_tabs_change() {
             "view.window != nil, !view.isHidden",
             "view.window != nil",
             "hidden controller accepts sidebar input",
+        ),
+        (
+            "placement-preference",
+            "preferTabSidebar(tabs)",
+            "",
+            "missing sidebar preference",
+        ),
+        (
+            "placement-phone",
+            "phoneSidebarAvailable(tabs, sample: 0)",
+            "false",
+            "available phone sidebar ignored",
+        ),
+        (
+            "placement-panes",
+            "refreshSidebarContent(self, tabs)",
+            "",
+            "display change left commands stale",
+        ),
+        (
+            "placement-page",
+            "reportTabPresentation(self)",
+            "",
+            "stale tab presentation",
+        ),
+        (
+            "sidebar-commands",
+            "visibility(mountsChanged: mountsChanged)",
+            "visibility()",
+            "display change left commands stale",
         ),
         (
             "sidebar-visibility",

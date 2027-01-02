@@ -1,9 +1,56 @@
 import UIKit
 
+#if TAB_ACCESSORY
+  @MainActor class TabAccessoryLayout: UIView {
+    weak var bar: TabBarHost?
+    var owner: ExactContentOwnerId?
+    private var reported: CGSize?
+    private var pending = false
+
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      guard !pending, window != nil, !bounds.isEmpty, bounds.size != reported else { return }
+      pending = true
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        pending = false
+        guard let bar, bar.accessoryWrapper === self, let host = bar.sessionView,
+          let session = host.session, let owner,
+          host.snapshot?.node(owner.node)?.generation == owner.generation,
+          window != nil, !bounds.isEmpty, bounds.size != reported
+        else { return }
+        var sample = ExactOwnerSample()
+        sample.width = Float(bounds.width)
+        sample.height = Float(bounds.height)
+        sample.cover = 1
+        let result = exact_session_update_owner(session, owner, &sample)
+        guard result >= 0 else { return host.refuse(host.sessionError()) }
+        reported = bounds.size
+        if result > 0 { host.take() }
+      }
+    }
+
+    func withdraw() {
+      guard reported != nil, let owner, let host = bar?.sessionView else { return }
+      DispatchQueue.main.async { [weak host] in
+        guard let host, let session = host.session,
+          host.snapshot?.node(owner.node)?.generation == owner.generation,
+          TabBarHost.attached(to: host)?.ownsAccessory(owner.node) != true
+        else { return }
+        let result = exact_session_update_owner(session, owner, nil)
+        guard result >= 0 else { return host.refuse(host.sessionError()) }
+        if result > 0 { host.take() }
+      }
+    }
+  }
+#else
+  typealias TabAccessoryLayout = UIView
+#endif
+
 @MainActor @inline(__always) private func accessoryContainer<T: UIView>(_: T, _ frame: CGRect)
-  -> UIView
+  -> TabAccessoryLayout
 {
-  UIView(frame: frame)
+  TabAccessoryLayout(frame: frame)
 }
 
 extension TabBarHost {
@@ -20,7 +67,15 @@ extension TabBarHost {
       }
       return
     }
-    if accessoryNode == accessoryId && accessoryView === view, let wrap = accessoryWrapper {
+    #if TAB_ACCESSORY
+      // Row recycling can give the same view and node number to a new owner.
+      let generation = session.snapshot?.node(accessoryId)?.generation
+      let sameOwner = (accessoryWrapper as? TabAccessoryLayout)?.owner?.generation == generation
+    #else
+      let sameOwner = true
+    #endif
+    if sameOwner, accessoryNode == accessoryId, accessoryView === view, let wrap = accessoryWrapper
+    {
       if view.superview !== wrap {
         guard !wrap.isDescendant(of: view) else { return }
         wrap.addSubview(view)
@@ -40,6 +95,12 @@ extension TabBarHost {
     guard !tbc.view.isDescendant(of: view) else { return }
     let size = hatchesSelected(session) ? view.bounds.size : view.frame.size
     let wrap = accessoryContainer(session, CGRect(origin: .zero, size: size))
+    #if TAB_ACCESSORY
+      if let generation {
+        wrap.bar = self
+        wrap.owner = ExactContentOwnerId(node: accessoryId, generation: generation)
+      }
+    #endif
     wrap.backgroundColor = .clear
     view.removeFromSuperview()
     if !syncNativeAccessoryMaskHook(session, view, true) {
@@ -104,6 +165,9 @@ extension TabBarHost {
   }
 
   func releaseAccessory() {
+    #if TAB_ACCESSORY
+      (accessoryWrapper as? TabAccessoryLayout)?.withdraw()
+    #endif
     if #available(iOS 26.0, *) {
       tabController?.bottomAccessory = nil
     }

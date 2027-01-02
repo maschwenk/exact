@@ -12,6 +12,12 @@ extension ExactSceneNode {
   var height: Float { 44 }
 }
 
+@MainActor final class UIMenuSystem {
+  static let main = UIMenuSystem()
+  var validations = 0
+  func setNeedsRevalidate() { validations += 1 }
+}
+
 @MainActor final class ContentPane: UIViewController {
   weak var host: SessionView?
   let root: UInt32
@@ -27,6 +33,8 @@ extension ExactSceneNode {
   func report() {}
   func releaseOwner() {}
 }
+
+@MainActor func geometryPage(_: SessionView, _: UInt32) -> UIView? { nil }
 
 extension SessionView {
   func paintChildren(_ id: UInt32, in scene: Snapshot) -> [UInt32] { scene.children(id) }
@@ -129,6 +137,12 @@ struct SidebarProbe {
     }
     check(bar.mode == .tabSidebar, "the tabs cannot become a sidebar")
     check(bar.tabs.allSatisfy { $0.preferredPlacement == .fixed }, "UIKit can rearrange the tabs")
+    #if compiler(>=6.4)
+      if #available(iOS 27, *) {
+        print("PLACEMENT_AVAILABLE")
+        check(bar.sidebar.preferredPlacement == .sidebar, "missing sidebar preference")
+      }
+    #endif
     let review = open(4, visit: 2)
     check(review !== library, "Review took the stack of Library")
     let (first, second) = (bar.tabs[0], bar.tabs[1])
@@ -280,6 +294,11 @@ struct SidebarProbe {
     show(4)
     session.syncTabBarHost()
     check(bar.mode == .tabBar, "the sidebar stays without the app's word")
+    #if compiler(>=6.4)
+      if #available(iOS 27, *) {
+        check(bar.sidebar.preferredPlacement == .automatic, "kept sidebar preference")
+      }
+    #endif
     let last = open(4, visit: 2)
     let slot = last.parent
     adaptive = 1
@@ -422,10 +441,46 @@ struct SidebarProbe {
     owner.traitOverrides.horizontalSizeClass = .regular
     window.layoutIfNeeded()
     check(sidebarParent(session, 15)?.isHidden == false, "toolbar stayed hidden after widening")
+    func changeDisplay(_ idiom: UIUserInterfaceIdiom) {
+      bar.traitOverrides.userInterfaceIdiom = idiom
+      var notify = { refreshSidebarContent(session, bar) }
+      #if compiler(>=6.4)
+        if #available(iOS 27, *) {
+          // An iPad keeps its sidebar when only the idiom changes. Switch modes
+          // with the delegate detached so we can deliver exactly one callback.
+          if idiom == .phone {
+            check(showsTabSidebar(bar), "available phone sidebar ignored")
+          }
+          let delegate = bar.sidebar.delegate
+          bar.sidebar.delegate = nil
+          bar.mode = idiom == .phone ? .tabBar : .tabSidebar
+          bar.sidebar.isHidden = false
+          bar.sidebar.delegate = delegate
+          notify = {
+            let reports = session.viewportRequests
+            delegate?.tabBarController?(bar, sidebarAvailabilityDidChange: bar.sidebar)
+            check(session.viewportRequests == reports + 1, "stale tab presentation")
+          }
+        }
+      #endif
+      window.layoutIfNeeded()
+      let menu = UIMenuSystem.main
+      let before = menu.validations
+      notify()
+      check(menu.validations == before + 1, "display change left commands stale")
+      let after = menu.validations
+      refreshSidebarContent(session, bar)
+      check(menu.validations == after, "unchanged display revalidated commands")
+    }
+    changeDisplay(.phone)
+    check(hiddenSidebarRoots(session) == [15], "unavailable toolbar accepts commands")
+    changeDisplay(.pad)
+    check(sidebarParent(session, 15)?.isHidden == false, "toolbar did not return")
     supplement(false)
     check(
       sidebarParent(session, 15) == nil && bar.sidebar.bottomBarView == nil, "removed toolbar stays"
     )
+    snap.tabBarRow?.adaptive = 0
     bar.traitOverrides.userInterfaceIdiom = .phone
     window.layoutIfNeeded()
     supplement(true)
@@ -441,6 +496,7 @@ struct SidebarProbe {
     session.views[17] = child
     session.views[16]?.addSubview(child)
     check(skipSidebarMount(session, 17) && child.superview == nil, "mounted through painted box")
+    snap.tabBarRow?.adaptive = 1
     bar.traitOverrides.userInterfaceIdiom = .pad
     window.layoutIfNeeded()
     supplement(true)
