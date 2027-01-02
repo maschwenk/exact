@@ -142,3 +142,29 @@ component App:
     assert!(script.contains("function routeArrive("));
     assert!(!script.contains("data-exact-af"));
 }
+
+#[test]
+fn only_a_standalone_page_watches_a_field_that_waits_for_an_answer() {
+    let source = r#"source list() -> string[]:
+  url "https://site.example/list"
+component App:
+  resource items = list() as shape string[] else empty()
+  view:
+    column:
+      input aria-label="Name" disabled=pending(items) autofocus=true
+"#;
+    for fragment in [None, Some("app".to_owned())] {
+        let (_dir, mut request) = crate::regressions_tests::fixture(source);
+        request.development = false;
+        let standalone = fragment.is_none();
+        request.fragment = fragment;
+        let site = crate::prepare(&request).unwrap();
+        let page = std::str::from_utf8(&site.files["index.html"]).unwrap();
+        assert!(page.contains(" autofocus"));
+        assert_eq!(
+            page.contains("attributeFilter:['disabled']"),
+            standalone,
+            "{page}"
+        );
+    }
+}
