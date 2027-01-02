@@ -48,11 +48,13 @@ pub(super) const DECLARATIONS: &[(&str, &str)] = declarations![
 /// The declarations of the other packages, which only tell the hosts that have them.
 const WITHOUT_OPERATIONS: &[(&str, &str)] = declarations![
     "calls",
+    "ink",
     "local-network",
     "maps",
     "pencil",
     "sensors",
     "shader",
+    "tips",
 ];
 
 fn without_operations(id: &str) -> Option<&'static str> {

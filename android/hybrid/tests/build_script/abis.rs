@@ -20,6 +20,7 @@ plan_answers() {{
         esac
     done
 }}
+provider_flag() {{ echo 0; }}
 . "$root/android/hybrid/plan-features.sh"
 app_ibc=$has_ibc{take}
 set | sed -n -e 's/^\(has_[a-z_0-9]*\)=.*1.*/\1/p' -e 's/^\(links_records\)=1$/\1/p'"#

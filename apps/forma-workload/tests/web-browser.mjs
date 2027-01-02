@@ -46,7 +46,7 @@ export async function connect(app) {
     .filter(path => existsSync(join(path, 'resources.json')));
   assert.equal(web.length, 1, 'one resident web host');
   const { port, profile = 'profile' } = JSON.parse(readFileSync(join(web[0], 'resources.json')));
-  const debug = readFileSync(join(web[0], profile, 'DevToolsActivePort'), 'utf8').split('\n')[0];
+  const debug = readFileSync(resolve(web[0], profile, 'DevToolsActivePort'), 'utf8').split('\n')[0];
   const origin = `http://127.0.0.1:${debug}`;
   const get = async path => {
     const response = await fetch(origin + path);
