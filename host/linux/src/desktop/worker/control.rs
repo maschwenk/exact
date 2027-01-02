@@ -50,6 +50,9 @@ pub(in crate::desktop) struct Control {
     pub kind: Kind,
     pub rect: Rect,
     pub enabled: bool,
+    /// Disabled, and neither inert nor without pointer events, so a press on it goes to nothing
+    /// behind it.
+    pub covers: bool,
     pub title: String,
     pub runs: Vec<text::Run>,
     /// The lines of a text, as layout placed them.

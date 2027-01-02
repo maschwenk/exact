@@ -452,3 +452,78 @@ fn seeded_a_capture_listener_elsewhere_changes_no_press_on_a_fixed_button_in_a_r
     let plan = contract::compile(&FIXED.replace("ELSEWHERE", elsewhere)).unwrap();
     in_window(name, plan, press_fixed());
 }
+
+const COVERED: &str = r#"component App:
+  state log = ""
+  action clear:
+    log = ""
+  action say(what: string):
+    log = `${log}${what}; `
+  view:
+    column width=400 height=400:
+      text "Page" width=100 height=40
+      button "Behind" press=say("press") width=300 height=40
+      box pointerdown=say("down") width=300 height=40
+      box position="relative" width=300 height=40:
+        button "Under" press=say("under") width=300 height=40
+        button "Over" disabled=true position="absolute" left=150 top=0 width=100 height=40
+      box pointerdown=say("around") position="relative" width=300 height=40:
+        button "Within" press=say("within") width=300 height=40
+        button "Front" disabled=true position="absolute" left=150 top=0 width=100 height=40
+      scroll width=300 height=60:
+        column position="relative" width=300 height=600:
+          button "Deep" press=say("deep") width=300 height=600
+          button "Lid" disabled=true position="absolute" left=150 top=0 width=100 height=60
+      button "Clear" press=clear width=100 height=40
+      text `Log ${log}.`
+      button "Off" disabled=true position="fixed" left=150 top=40 width=100 height=80
+      button "Inert" inert=true position="fixed" left=10 top=40 width=40 height=80
+      button disabled=true pointer-events="none" position="fixed" left=55 top=40 width=40 height=80:
+        text "Pass"
+      button disabled=true pointer-events="none" position="fixed" left=100 top=40 width=40 height=80:
+        row:
+          text "Row"
+"#;
+
+/// A disabled button keeps a press from what lies behind it, and not from what holds both. An inert
+/// one and one without pointer events let it through.
+async fn press_covered() {
+    use gdk::EventType::{TouchBegin, TouchEnd};
+    let hand = Hand::opened("Page").await;
+    for (top, free, covered) in [
+        (40., "press; ", ""),
+        (80., "down; ", ""),
+        (120., "under; ", ""),
+        (160., "around; within; ", "around; "),
+    ] {
+        for (x, log) in [(270., free), (200., covered)] {
+            at(&hand, top, [x, 20.], &["click", "1"]).await;
+            at(&hand, 80., [270., 20.], &["click", "1"]).await;
+            logs(&hand, &format!("{log}down; ")).await;
+            cleared(&hand).await;
+            for kind in [TouchBegin, TouchEnd] {
+                touch(&hand, kind, FINGER, [x, top + 20.]).await;
+            }
+            at(&hand, 80., [270., 20.], &["click", "1"]).await;
+            logs(&hand, &format!("{log}down; ")).await;
+            cleared(&hand).await;
+        }
+    }
+    for top in [40., 80.] {
+        for x in [30., 75., 120.] {
+            at(&hand, top, [x, 20.], &["click", "1"]).await;
+        }
+    }
+    logs(&hand, "press; press; press; down; down; down; ").await;
+    swipes(&hand, [200., 250.]).await;
+    assert!(scrolled(&hand, [270., 230.]) > 0.);
+    hand.0.close();
+}
+
+#[test]
+#[ignore = "requires an isolated X11 display with xdotool"]
+fn seeded_a_disabled_button_covers_what_lies_behind_it_in_a_real_window() {
+    let name =
+        "contacts::tests::controls::seeded_a_disabled_button_covers_what_lies_behind_it_in_a_real_window";
+    in_window(name, contract::compile(COVERED).unwrap(), press_covered());
+}
