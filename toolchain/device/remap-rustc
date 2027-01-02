@@ -58,4 +58,9 @@ fi
 if [ -n "${EXACT_CORE_LINKS:-}" ]; then
     set -- "$@" "--remap-path-prefix=$EXACT_CORE_LINKS=exact3/generated/core-links.rs"
 fi
+# Only quick simulator development builds set this private env var via device_cargo_quick;
+# shipping, Android, and release builds never inherit a compiler cache wrapper.
+if [ -n "${EXACT_QUICK_RUSTC_CACHE_WRAPPER:-}" ]; then
+    exec "$EXACT_QUICK_RUSTC_CACHE_WRAPPER" "$@"
+fi
 exec "$@"

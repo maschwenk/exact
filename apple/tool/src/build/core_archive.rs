@@ -587,7 +587,7 @@ pub(super) fn dynamic_archive(
     let target = catalogue::target(options.simulator);
     let mut args = ios_dynamic_recipe(archive_path(&dir)?, target, (catalogue, piece), host);
     push_quick(&mut args, host.quick);
-    let cargo = catalogue::device_cargo(&root(), &dir, &mut args)?;
+    let cargo = catalogue::device_cargo_quick(&root(), &dir, &mut args, host.quick)?;
     run_archive(cargo, &args, library)
 }
 
@@ -1427,7 +1427,7 @@ pub(super) fn archive_command(
         let (package, _) = admit(plan.development, &plan.catalogue, &plan.piece)?;
         queries::command(out, &directory, package, &plan.piece, query, &mut args)?
     } else {
-        catalogue::device_cargo(&root(), &directory, &mut args)?
+        catalogue::device_cargo_quick(&root(), &directory, &mut args, plan.quick)?
     };
     if let Some(store) = &plan.mac_store {
         if let Some(package) = &plan.mac_store_package {

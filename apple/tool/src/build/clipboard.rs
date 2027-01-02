@@ -63,6 +63,19 @@ impl Adapter {
         args: &mut Vec<String>,
         link: Option<&mut Vec<String>>,
     ) -> Result<()> {
+        self.attach_with_optimization(out, sdk, triple, cache, false, args, link)
+    }
+
+    pub(super) fn attach_with_optimization(
+        self,
+        out: &Path,
+        sdk: &str,
+        triple: &str,
+        cache: &Path,
+        simulator_development: bool,
+        args: &mut Vec<String>,
+        link: Option<&mut Vec<String>>,
+    ) -> Result<()> {
         use exact_module_schema::codegen::{generate_swift6, pascal_slug};
         let (name, slice, schema, runtime) = match self {
             Self::Clipboard => ("Clipboard", "core", exact_pkg_clipboard::schema(), true),
@@ -95,7 +108,11 @@ impl Adapter {
             .transpose()?
             .unwrap_or_default();
         let compile = |module: &str, inputs: &[PathBuf], destination: &Path| -> Result<()> {
-            let mut command = swift_link::optimized_module(module, "6", sdk, triple);
+            let mut command = if simulator_development {
+                swift_link::module_command(module, "6", sdk, triple, ["-Onone".into()])
+            } else {
+                swift_link::optimized_module(module, "6", sdk, triple)
+            };
             command.extend_from_slice(&includes);
             command.extend(strings(&[
                 "-I",

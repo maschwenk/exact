@@ -91,7 +91,28 @@ pub fn product_directory(name: &str) -> PathBuf {
     if let Some(private) = std::env::var_os("EXACT_HOURLY_PRODUCTS").filter(|_| !declared) {
         return PathBuf::from(private).join(name);
     }
+    if !declared {
+        if let Some(target_dir) =
+            std::env::var_os("CARGO_TARGET_DIR").filter(|value| !value.is_empty())
+        {
+            let dir = PathBuf::from(target_dir);
+            let base = if dir.is_absolute() {
+                dir
+            } else {
+                root().join(dir)
+            };
+            let checkout = root().canonicalize().unwrap_or_else(|_| root());
+            let hash = checkout_hash(&checkout);
+            return base.join("skelios").join(hash).join(name);
+        }
+    }
     root().join(shared)
+}
+
+fn checkout_hash(checkout: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(checkout.as_os_str().as_encoded_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The folder that one build writes. A resident host brings its own.

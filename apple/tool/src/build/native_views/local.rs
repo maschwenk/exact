@@ -522,6 +522,7 @@ impl Build<'_> {
 #[derive(Clone, Copy)]
 enum Composition<'a> {
     Embedded,
+    EmbeddedDevelopment,
     Tests,
     Development(&'a str),
     Installed(&'a Path),
@@ -936,27 +937,12 @@ impl Packages {
         self.attach_swift(ctx, sources, None, false)
     }
 
-    pub(in crate::build) fn simulator_jobs(
+    pub(in crate::build) fn attach_simulator_development(
         &self,
-        out: &Path,
-        id: &str,
-    ) -> crate::Result<Option<SimulatorJobs>> {
-        #[cfg(unix)]
-        if let (Some(cache), Some(root)) = (out.parent(), &self.legacy_root) {
-            if self.providers.is_empty()
-                && !root.join("SDK").exists()
-                && !root.join("Frameworks").exists()
-            {
-                // A default argument in one file can capture another file's
-                // location. Keep the whole provider on real paths in that case.
-                for source in &self.legacy {
-                    let text = fs::read_to_string(source)?;
-                    return_if!(captures_source_location(&text) => Ok(None));
-                }
-                return Ok(Some(SimulatorJobs::share(cache, id, root, out)?));
-            }
-        }
-        Ok(None)
+        ctx: &Build<'_>,
+        sources: &mut Vec<PathBuf>,
+    ) -> Result<Vec<String>, String> {
+        self.build_swift(ctx, sources, Composition::EmbeddedDevelopment, false)
     }
 
     pub fn attach_development(
@@ -1305,6 +1291,9 @@ impl Packages {
             Composition::Tests => {
                 let flags = development_flags(ctx.sdk_name, ctx.cache, "");
                 (flags.clone(), Product::Archive, flags)
+            }
+            Composition::EmbeddedDevelopment => {
+                (strings(&["-Onone"]), Product::Archive, strings(&["-Onone"]))
             }
             _ => (
                 strings(&["-Osize", "-Xfrontend", "-mergeable-traps"]),

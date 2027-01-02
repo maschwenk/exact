@@ -994,11 +994,7 @@ fn diagnostic(jobs: &SimulatorJobs, mut error: Failure) -> Failure {
     error
 }
 
-pub(super) fn optimized_module(name: &str, version: &str, sdk: &str, triple: &str) -> Vec<String> {
-    module_command(name, version, sdk, triple, [SWIFT_OPTIMIZATION.into()])
-}
-
-pub(super) use product::{device_symbols, save_dsym};
+pub(super) use product::{app_module, device_symbols, optimized_module, save_dsym};
 
 pub(super) fn module_runtime(triple: &str) -> Vec<PathBuf> {
     let runtime = root().join("modules/apple-runtime");
@@ -1166,7 +1162,7 @@ pub(super) fn compile_and_link(
         .names
         .with_resolved_module(|name| packages.has_module(name));
     let mut args = strings(&["--sdk", ctx.sdk_name]);
-    args.extend(optimized_module(&names.module, "5", ctx.sdk, ctx.triple));
+    args.extend(app_module(ctx, &names.module));
     args.push("-import-objc-header".into());
     args.push(ctx.out.join("Bridge.h").display().to_string());
     let separate = (development || ctx.own.module_host)
@@ -1207,12 +1203,14 @@ pub(super) fn compile_and_link(
         false
     };
     let clipboard = ctx.own.config.clipboard_writer;
+    let sim_dev = simulator && development;
     let mut attach = |adapter: clipboard::Adapter| {
-        adapter.attach(
+        adapter.attach_with_optimization(
             ctx.out,
             ctx.sdk,
             ctx.triple,
             ctx.swift_cache_root,
+            sim_dev,
             &mut args,
             separate.then_some(&mut link),
         )
@@ -1251,6 +1249,8 @@ pub(super) fn compile_and_link(
     };
     if separate {
         link.extend(packages.attach_development(&package_build, &mut sources)?);
+    } else if sim_dev {
+        args.extend(packages.attach_simulator_development(&package_build, &mut sources)?);
     } else {
         args.extend(packages.attach(&package_build, &mut sources)?);
     }

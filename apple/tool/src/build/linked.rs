@@ -40,7 +40,7 @@ pub(super) fn packages(
         if packages.reads_only(&[app, &root()]) {
             return Ok(Ok(PackageInputs::default()));
         }
-        return Ok(Err("the link reads a Rust module, a Metal shader, standalone Swift or a module outside the app and checkout".into()));
+        return Ok(Err("the link reads a Rust module, a Metal shader, modules/apple/SDK or a module outside the app and checkout".into()));
     }
     // SwiftPM sees a stable path. Only use a fresh directory, so a deleted source
     // cannot survive in the next build. The output lock covers its lifetime.
@@ -170,6 +170,7 @@ impl Slot {
             let Some(commands) = last.commands else {
                 return Ok(Some("the last link has no editor commands".into()));
             };
+            fs::create_dir_all(dir)?;
             native_views::local::publish_commands(dir, &commands)?;
         }
         for name in copies {
@@ -350,6 +351,14 @@ fn inputs(
     }
     inputs.insert("what the app uses".into(), digest(&features));
     app_files(app_dir, &mut inputs)?;
+    for path in &own.packages.legacy {
+        let rel = path
+            .strip_prefix(app_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned();
+        inputs.insert(rel, file_digest(path)?);
+    }
     for (name, digest) in &packages.files {
         // A save between staging a provider and walking the app can give two
         // versions of the same path. Neither qualifies a later build for reuse.
@@ -484,13 +493,15 @@ fn app_code_digest(code: &app_code::Build<'_>) -> Result<String> {
 fn app_files(app: &Path, inputs: &mut Digests) -> Result<()> {
     let read = |path: &Path, dir: bool| {
         let name = &*path.file_name().unwrap_or_default().to_string_lossy();
-        let provider = path.starts_with("modules") && path.components().count() == 3;
+        let legacy_apple = path.starts_with("modules/apple");
+        let provider =
+            path.starts_with("modules") && !legacy_apple && path.components().count() == 3;
         let other = |target: &Target| *target != Target::Ios && target.as_str() == name;
         let compiled =
             ["contract", "ts", "md", "log"].map(|end| name.ends_with(&format!(".{end}")));
         !name.starts_with('.')
             && if dir {
-                !matches!(name, "node_modules" | "target")
+                (legacy_apple || !matches!(name, "node_modules" | "target"))
                     && !(provider && Target::ALL.iter().any(other))
             } else {
                 !compiled.contains(&true)
@@ -628,7 +639,8 @@ fn toolchain(sdk_name: &str) -> Result<String> {
         | "EXACT_SHOW_SIMULATOR"
         | "EXACT_NON_INTERACTIVE"
         | "EXACT_IOS_DEV_ADDRESS"
-        | "EXACT_PHONE_SIMULATOR" => false,
+        | "EXACT_PHONE_SIMULATOR"
+        | "EXACT_RUSTC_CACHE_WRAPPER" => false,
         _ => name.starts_with("EXACT_"),
     };
     for (name, value) in env {

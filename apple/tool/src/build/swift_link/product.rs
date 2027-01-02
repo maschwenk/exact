@@ -1,6 +1,36 @@
 //! Link the compiled app with its archives, sign it for the simulator and finish its bundle.
 use super::*;
 
+pub(in crate::build) fn optimized_module(
+    name: &str,
+    version: &str,
+    sdk: &str,
+    triple: &str,
+) -> Vec<String> {
+    module_command(name, version, sdk, triple, [SWIFT_OPTIMIZATION.into()])
+}
+
+pub(in crate::build) fn development_simulator_module(
+    name: &str,
+    version: &str,
+    sdk: &str,
+    triple: &str,
+) -> Vec<String> {
+    let mut args = module_command(name, version, sdk, triple, ["-Onone".into()]);
+    args.retain(|arg| arg != "-whole-module-optimization");
+    args
+}
+
+/// A Swift 5 module of the app. Only a simulator development build skips optimization.
+pub(in crate::build) fn app_module(ctx: &SwiftLinkInputs<'_>, name: &str) -> Vec<String> {
+    let module = if ctx.options.simulator && ctx.options.development {
+        development_simulator_module
+    } else {
+        optimized_module
+    };
+    module(name, "5", ctx.sdk, ctx.triple)
+}
+
 pub(super) fn write_edit_link(bundle: &Path, token: [u8; 16]) -> Result<()> {
     // The signer rejects arbitrary bytes beginning with a script or executable header.
     fs::write(bundle.join(actor::EDIT_LINK), prebuilt::digest(&token))?;
@@ -295,7 +325,8 @@ pub(super) fn link_and_finalize(
             )+
         };
     }
-    check_hosts! {
+    if !(simulator && development) {
+        check_hosts! {
         ctx.own.config.uikit.inline_cancel, "inline search with `cancel`", "InlineSearch.swift" => ["InlineSearch"];
         ctx.own.config.uikit.show_file, "showFile", "apple/share-files" => ["ShownFile", "FilePreview", "FilePreviewCommand"];
         ctx.own.config.uikit.show_file || ctx.own.config.share_files, "file previews or shares", "apple/share-files" => ["ShareCopies"];
@@ -370,6 +401,7 @@ pub(super) fn link_and_finalize(
         hooks.custom_fonts, "custom fonts", "FontsHost.swift" => ["CustomFontsHost"];
         ctx.keyboard_host, "keyboard resize", "KeyboardHost.swift" => ["KeyboardHost"];
         ctx.hooks.image_events.any(), "<image load=...>", "ImageLoad.swift" => ["ImageLoadHost"];
+        }
     }
     reject_if!(index.has_root("SceneAudioView") != ctx.own.config.playback.audio =>
         "SceneAudioView must link exactly when the plan declares audio");

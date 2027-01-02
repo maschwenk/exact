@@ -42,6 +42,44 @@ fn private_imports_keep_the_simulator_graph_in_the_product() {
     }
 }
 
+#[test]
+fn standalone_apple_modules_and_frameworks_allow_reads_only_without_sdk() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path();
+    let legacy_root = app.join("modules/apple");
+    fs::create_dir_all(legacy_root.join("Frameworks/iphonesimulator")).unwrap();
+    let swift = legacy_root.join("Sample.swift");
+    fs::write(&swift, "struct App {}").unwrap();
+    let packages = Packages {
+        legacy_root: Some(legacy_root.clone()),
+        legacy: vec![swift],
+        ..Default::default()
+    };
+    assert!(packages.reads_only(&[app]));
+    let outside = tempfile::tempdir().unwrap();
+    assert!(!packages.reads_only(&[outside.path()]));
+    fs::create_dir_all(legacy_root.join("SDK")).unwrap();
+    assert!(!packages.reads_only(&[app]));
+}
+
+#[test]
+fn standalone_apple_modules_reject_reads_only_with_metal_shader() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path();
+    let legacy_root = app.join("modules/apple");
+    fs::create_dir_all(&legacy_root).unwrap();
+    let swift = legacy_root.join("Sample.swift");
+    fs::write(&swift, "struct App {}").unwrap();
+    let packages = Packages {
+        legacy_root: Some(legacy_root.clone()),
+        legacy: vec![swift],
+        ..Default::default()
+    };
+    assert!(packages.reads_only(&[app]));
+    fs::write(legacy_root.join("Shader.metal"), "#include \"other.h\"\n").unwrap();
+    assert!(!packages.reads_only(&[app]));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "builds and links SwiftPM providers against the Mac and iOS SDKs"]

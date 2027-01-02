@@ -56,10 +56,19 @@ impl Packages {
 
     /// Whether the link takes the packages' files from these folders alone. A Swift package
     /// or the `#include` of a shader can name files that neither folder has.
+    /// Standalone `modules/apple/` Swift sources and prebuilt `Frameworks/` inside the app folder
+    /// are hashed by `linked::app_files`, unless a legacy `SDK/` SwiftPM checkout or `.metal`
+    /// shader is present.
     pub(in crate::build) fn reads_only(&self, folders: &[&Path]) -> bool {
         let inside = |path: &PathBuf| folders.iter().any(|folder| path.starts_with(folder));
-        self.shares_compiler_work()
+        !self.graph.has_packages()
             && self.graph.shaders.is_empty()
+            && self.legacy_root.as_ref().is_none_or(|root| {
+                inside(root)
+                    && root.join("SDK").symlink_metadata().is_err()
+                    && !has_legacy_metal_shaders(root)
+            })
+            && self.legacy.iter().all(inside)
             && self
                 .providers
                 .iter()
@@ -70,4 +79,38 @@ impl Packages {
     pub fn shares_compiler_work(&self) -> bool {
         self.legacy.is_empty() && self.legacy_root.is_none() && !self.graph.has_packages()
     }
+
+    pub(in crate::build) fn simulator_jobs(
+        &self,
+        out: &Path,
+        id: &str,
+    ) -> crate::Result<Option<SimulatorJobs>> {
+        #[cfg(unix)]
+        if let (Some(cache), Some(root)) = (out.parent(), &self.legacy_root) {
+            if self.providers.is_empty()
+                && !root.join("SDK").exists()
+                && !root.join("Frameworks").exists()
+            {
+                // A default argument in one file can capture another file's
+                // location. Keep the whole provider on real paths in that case.
+                for source in &self.legacy {
+                    let text = fs::read_to_string(source)?;
+                    return_if!(captures_source_location(&text) => Ok(None));
+                }
+                return Ok(Some(SimulatorJobs::share(cache, id, root, out)?));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn has_legacy_metal_shaders(root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return true;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        !name.starts_with('.') && entry.path().extension().is_some_and(|ext| ext == "metal")
+    })
 }

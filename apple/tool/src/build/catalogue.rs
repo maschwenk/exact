@@ -1175,12 +1175,31 @@ pub(crate) fn device_cargo(
     snapshots: &Path,
     args: &mut Vec<String>,
 ) -> Result<Command> {
-    device_cargo_in(
+    device_cargo_quick(workspace, snapshots, args, false)
+}
+
+/// Like [`device_cargo`], forwarding `EXACT_RUSTC_CACHE_WRAPPER` into `remap-rustc` only for
+/// quick simulator development builds so release/catalogue builds stay deterministic.
+pub(crate) fn device_cargo_quick(
+    workspace: &Path,
+    snapshots: &Path,
+    args: &mut Vec<String>,
+    quick: bool,
+) -> Result<Command> {
+    let mut cargo = device_cargo_in(
         || sysroot(workspace, tool_command("rustc")),
         workspace,
         snapshots,
         args,
-    )
+    )?;
+    if quick {
+        if let Some(wrapper) =
+            std::env::var_os("EXACT_RUSTC_CACHE_WRAPPER").filter(|value| !value.is_empty())
+        {
+            cargo.env("EXACT_QUICK_RUSTC_CACHE_WRAPPER", wrapper);
+        }
+    }
+    Ok(cargo)
 }
 
 /// The folder of the toolchain that `rustc` belongs to in `folder`.
@@ -1342,7 +1361,9 @@ impl DeviceWrapper {
         args.splice(position..position, strings(&["--config", &config]));
         cargo
             .env("RUSTC_WRAPPER", &self.path)
-            .env("RUSTC_WORKSPACE_WRAPPER", "");
+            .env("RUSTC_WORKSPACE_WRAPPER", "")
+            .env("EXACT_RUSTC_CACHE_WRAPPER", "")
+            .env("EXACT_QUICK_RUSTC_CACHE_WRAPPER", "");
         if builds_std(args) {
             // The pinned stable Cargo takes `-Z` options only with this.
             cargo.env("RUSTC_BOOTSTRAP", "1");

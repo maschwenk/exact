@@ -1472,3 +1472,19 @@ fn a_phone_link_token_is_always_a_signable_resource() {
         );
     }
 }
+
+#[test]
+fn development_simulator_module_uses_onone_without_wmo() {
+    let args = super::development_simulator_module(
+        "SampleApp",
+        "5",
+        "/sdk",
+        "arm64-apple-ios18.0-simulator",
+    );
+    assert!(args.iter().any(|a| a == "-Onone"), "{args:?}");
+    assert!(!args.iter().any(|a| a == "-Osize"), "{args:?}");
+    assert!(
+        !args.iter().any(|a| a == "-whole-module-optimization"),
+        "{args:?}"
+    );
+}

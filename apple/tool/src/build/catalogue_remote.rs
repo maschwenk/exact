@@ -21,6 +21,15 @@ pub(crate) fn device_cargo(_: &Path, _: &Path, _: &mut Vec<String>) -> Result<Co
     Err(requires_mac())
 }
 
+pub(crate) fn device_cargo_quick(
+    _: &Path,
+    _: &Path,
+    _: &mut Vec<String>,
+    _: bool,
+) -> Result<Command> {
+    Err(requires_mac())
+}
+
 pub(super) fn sysroot(_: &Path, _: Command) -> Result<String> {
     Err(requires_mac())
 }

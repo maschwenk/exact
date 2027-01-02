@@ -601,3 +601,75 @@ EXACT_EXPORT(Page, titleText);
     assert_eq!(read("first"), first);
     assert_ne!(read("second"), first);
 }
+
+#[test]
+fn legacy_apple_subdirs_are_hashed_for_linked_reuse() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path();
+    let files = [
+        "modules/apple/android/A.swift",
+        "modules/apple/macos/A.swift",
+        "modules/apple/target/A.swift",
+        "modules/apple/web/A.swift",
+    ];
+    for file in files {
+        let p = app.join(file);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "struct First {}").unwrap();
+    }
+    let mut before = Digests::new();
+    app_files(app, &mut before).unwrap();
+    for file in files {
+        assert!(
+            before.contains_key(file),
+            "linked but not hashed: {file} (keys={:?})",
+            before.keys().collect::<Vec<_>>()
+        );
+    }
+    fs::write(app.join("modules/apple/web/A.swift"), "struct Second {}").unwrap();
+    let mut after = Digests::new();
+    app_files(app, &mut after).unwrap();
+    assert_ne!(before, after);
+}
+
+#[cfg(unix)]
+#[test]
+fn remap_rustc_only_chains_private_quick_wrapper_env() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("wrapper-ran");
+    let fake_wrapper = temp.path().join("fake-wrapper.sh");
+    fs::write(
+        &fake_wrapper,
+        format!(
+            "#!/bin/sh\necho ran > '{}'\nexec \"$@\"\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let remap = root().join("toolchain/device/remap-rustc");
+    let rustc = crate::run("which", &strings(&["rustc"])).unwrap();
+    // Exporting EXACT_RUSTC_CACHE_WRAPPER directly (e.g. Android/release) MUST NOT run wrapper.
+    let status = std::process::Command::new(&remap)
+        .arg(&rustc)
+        .arg("--version")
+        .env("EXACT_RUSTC_CACHE_WRAPPER", &fake_wrapper)
+        .env_remove("EXACT_QUICK_RUSTC_CACHE_WRAPPER")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        !marker.exists(),
+        "release/Android path must not invoke wrapper"
+    );
+    // Only the private EXACT_QUICK_RUSTC_CACHE_WRAPPER chains the wrapper.
+    let status = std::process::Command::new(&remap)
+        .arg(&rustc)
+        .arg("--version")
+        .env("EXACT_QUICK_RUSTC_CACHE_WRAPPER", &fake_wrapper)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(marker.exists(), "quick simulator path must invoke wrapper");
+}

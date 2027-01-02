@@ -34,7 +34,7 @@ pub(super) fn swift(
     host: Option<&mut Vec<String>>,
 ) -> Result<PathBuf> {
     let archive = ctx.out.join("libExactVectors.a");
-    let mut args = swift_link::optimized_module("ExactVectors", "5", ctx.sdk, ctx.triple);
+    let mut args = swift_link::app_module(ctx, "ExactVectors");
     args.extend(strings(&["-emit-library", "-static"]));
     if let Some(host) = host {
         let dir = native_views::reuse::sdk_directory(ctx.out, "ExactVectors", host)?;
