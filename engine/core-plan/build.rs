@@ -480,12 +480,6 @@ fn main() {
     let scene = "../../scene/tables/scene.json";
     println!("cargo:rerun-if-changed={scene}");
     let table: Value = serde_json::from_slice(&fs::read(scene).unwrap()).unwrap();
-    let heading = rows(&table["tables"])
-        .find(|r| r["name"] == "Heading")
-        .unwrap();
-    let level = rows(&heading["fields"]).find(|f| f[0] == "level").unwrap();
-    let bounds = &level[2];
-    writeln!(out, "pub const HEADING_LEVEL: [u32; 2] = {bounds};").unwrap();
     println!("cargo:rustc-check-cfg=cfg(exact_delivery_check)");
     println!("cargo:rustc-check-cfg=cfg(exact_selection_events)");
     println!("cargo:rustc-check-cfg=cfg(exact_composition)");

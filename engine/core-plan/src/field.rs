@@ -34,12 +34,11 @@ pub(super) fn publish<const SELECT: u32>(
     let formatted;
     let string = matches!(field, Field::String(_) | Field::Role);
     let scalar = |v: &Value| matches!(v, Value::Number(_)) || v.as_str().is_some();
-    // A whole heading outside the scene's range must still refuse the turn.
-    let invalid = |v: &Value| (string && !scalar(v)) || (field == Field::Heading && !whole(v));
+    let level = value.and_then(Value::as_number).and_then(level);
+    let heading = field == Field::Heading;
+    let invalid = |v: &Value| (string && !scalar(v)) || (heading && level.is_none());
     let value = match value {
-        Some(Value::Number(n)) if field == Field::Heading && valid_level(*n) => {
-            Some(Operand::Level(*n as u32))
-        }
+        Some(Value::Number(_)) if heading && level.is_some() => level.map(Operand::Level),
         Some(v) if invalid(v) => {
             if let Some(journal) = journal {
                 let name = crate::support::named(field).unwrap_or("property");
@@ -81,15 +80,10 @@ pub(super) fn publish<const SELECT: u32>(
     Ok(())
 }
 
-fn whole(value: &Value) -> bool {
-    let in_bits = |n: f64| n >= i64::MIN as f64 && n < -(i64::MIN as f64);
-    matches!(value, Value::Number(n) if n.is_finite() && crate::vocab::f64_fract_is_zero(*n) && in_bits(*n))
-}
-
-/// Whether a literal level is one the scene's row holds.
-pub(super) fn valid_level(n: f64) -> bool {
-    let [min, max] = crate::catalog::HEADING_LEVEL;
-    crate::vocab::f64_fract_is_zero(n) && (f64::from(min)..=f64::from(max)).contains(&n)
+/// An `aria-level`. A tree item can have any from 1.
+pub(super) fn level(n: f64) -> Option<u32> {
+    let whole = crate::vocab::f64_fract_is_zero(n) && (1. ..=f64::from(u32::MAX)).contains(&n);
+    whole.then_some(n as u32)
 }
 
 /// What one turn could not read of its styles.

@@ -55,6 +55,8 @@ pub(crate) struct Script {
     /// The options of a virtualized listbox can all be outside its window.
     pub(crate) rows: bool,
     pub(crate) tree: bool,
+    /// The items of a tree say with `aria-level` which item they are under.
+    pub(crate) levels: bool,
     /// Only the page can tell whether a field controls a listbox or a tree.
     pub(crate) popups: bool,
     /// A grid with authored keys separates its controls from toolbar and menu keys.
@@ -254,6 +256,8 @@ pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Select
     let mut supplied = BTreeSet::new();
     let mut invokers = BTreeSet::new();
     let mut segments = false;
+    // The trees with an item that gives its level.
+    let mut levels = BTreeSet::new();
     let mut seen_toolbars = BTreeSet::new();
     for &(id, arm) in expr::constant_guards(plan) {
         arms.entry(id).or_insert(arm);
@@ -607,6 +611,9 @@ pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Select
                     || toolbar && (owner.replaceable || !seen_toolbars.insert(parent.0)))
             {
                 supplied.insert(parent.0);
+                if groups.contains("tree") && has(PropId::AccessibilityHeadingLevel) {
+                    levels.insert(parent.0);
+                }
             }
             fieldset |= owner.in_fieldset && (button || toolbar || grid || choices(groups));
             // The browser moves focus between the buttons and links of other groups.
@@ -708,6 +715,7 @@ pub(crate) fn select_arms(plan: &Plan, mut arms: BTreeMap<u32, usize>) -> Select
             .iter()
             .any(|&id| crate::list_window::reaches_options(plan, NodesId(id))),
         tree,
+        levels: !levels.is_disjoint(&supplied),
         popups: popups && (listbox || tree),
         own_grid: keyed_grid
             && (widgets || !group_keys.is_empty() || own_groups && keys == Some(Keys::Menus)),
@@ -891,16 +899,22 @@ fn install(script: Script, fragment: bool) -> String {
         // An opening that the app cancels puts back what it replaced.
         // Firefox leaves a focused option that is partly in view where it is, so `navigate` also
         // scrolls to it. Enter and Space press an item, so they end the label that a person types.
-        // A virtualized list with no usable mounted option is a Tab stop itself, and gives a focus
-        // from the keyboard to its first usable option. A click leaves the list where it is. The
-        // search mounts rows, which calls `update`, so only a new focus starts it.
+        // A virtualized list with no usable mounted option is a Tab stop itself if its data has one,
+        // and gives a focus from the keyboard to its first usable option. A click leaves the list
+        // where it is. The search mounts rows, which calls `update`, so only a new focus starts it.
+        // Tab reads the data again, since a row outside the window can turn on without a change of
+        // the page.
         let mut recovery = include_str!("tab-recovery.js").to_owned();
         for (part, selected) in [
             ("panels", selected == Keys::Panels),
             ("local", script.own_groups),
+            ("levels", script.levels),
+            // Around the one before it.
             ("tree", script.tree),
             // Inside the next one.
             ("claim", fragment || script.own_groups),
+            // Inside the next one.
+            ("fragment", fragment),
             ("rows", script.rows),
             ("choices", script.tree || script.listbox),
             ("returns", script.returns),
@@ -909,7 +923,6 @@ fn install(script: Script, fragment: bool) -> String {
             ("toolbar", toolbar),
             ("grid", script.grid),
             ("bound", script.own_grid),
-            ("fragment", fragment),
         ] {
             recovery = crate::routes::select_template(&recovery, part, selected);
         }

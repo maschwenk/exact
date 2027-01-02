@@ -117,6 +117,7 @@ impl<C: Calls, H: Http, const D: bool, const E: bool, const R: bool, const S: u3
                 rtl,
                 self.engine.list_rows(owner).is_some(),
                 self.engine.group_rows(owner),
+                |node| self.engine.level(node),
             );
             supplied = choices.is_none();
         }
@@ -197,7 +198,9 @@ impl<C: Calls, H: Http, const D: bool, const E: bool, const R: bool, const S: u3
 
     /// Tab enters a group at an item that is not mounted. False if it has none.
     pub(super) fn enter_rows(&mut self, owner: u32) -> bool {
-        let reached = self.engine.reach_item(owner, owner, &[], &Reach::First);
+        let reached = self
+            .engine
+            .reach_item(owner, owner, &Default::default(), &Reach::First);
         self.aim_item(reached)
     }
 

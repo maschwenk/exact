@@ -732,7 +732,8 @@ impl super::TextNode {
             .string_eq(StringProperty::RoleTokens, "heading")
             .then(|| {
                 (
-                    props.heading_level().unwrap_or(2),
+                    // The scene and the hosts have six.
+                    props.heading_level().unwrap_or(2).min(6),
                     self.layout.map_or(16., |l| l.text.size(l.font_size)),
                     self.layout
                         .filter(|l| l.text.start.weight != 0)

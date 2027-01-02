@@ -289,7 +289,7 @@ fn binding_in<const SELECT: u32>(
 ) -> Option<Binding> {
     let styles = links.styles.map(|s| s.parse);
     match (rule, v) {
-        (Lower::Property(Field::Heading), Value::Number(n)) if crate::field::valid_level(n) => {
+        (Lower::Property(Field::Heading), Value::Number(n)) if crate::field::level(n).is_some() => {
             Some(Binding::NoLayout)
         }
         (

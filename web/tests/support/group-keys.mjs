@@ -102,6 +102,18 @@ const pageList = `component App:
       text "Xylophone" role="option"
 `;
 
+const latePart = `component App:
+  state on = 300
+  action turn:
+    on = 150
+  view:
+    column:
+      list virtualized=true role="listbox" aria-label="Options" height=96 estimated-item-height=24:
+        for i in range(200) key=i:
+          button i.toString() height=24 role="option" disabled=(i != on)
+      button "Turn" press=turn
+`;
+
 export function registerGroupKeys(published, publishPage) {
   for (const engine of ['chromium', 'firefox', 'webkit']) {
     published(`${engine} group keys pass over the items that are off`, 'items-' + engine, desktop('items.contract'), '/', async page => {
@@ -109,15 +121,23 @@ export function registerGroupKeys(published, publishPage) {
       for (const [keys, label, text] of JSON.parse(desktop('items.json'))) {
         // On a Mac, WebKit gives Tab to text fields alone and Option-Tab to every control.
         const tab = engine === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
-        const press = () => page.keyboard.press(keys.replace('shift', 'Shift').replace('Tab', tab));
-        await press();
-        // A virtualized list whose options are all off keeps the focus itself, unless it is off too.
-        for (const name of keys === 'Tab' ? ['Closed', 'Paths'] : ['Paths', 'Closed']) {
-          if (await page.evaluate(name => document.activeElement.ariaLabel === name, name)) await press();
-        }
+        await page.keyboard.press(keys.replace('shift', 'Shift').replace('Tab', tab));
         await page.waitForFunction(label => document.activeElement.textContent === label, label, {timeout: 5000})
           .catch(async () => { throw Error(`${keys}: not ${label} but ${await page.evaluate(() => document.activeElement.outerHTML.slice(0, 200))}`); });
         if (text) await page.getByText(text, {exact: true}).waitFor();
+      }
+    }, [], {}, engine);
+  }
+
+  for (const engine of ['chromium', 'firefox', 'webkit']) {
+    published(`${engine} keys move in a tree of flat rows`, 'flat-' + engine, desktop('flat.contract'), '/', async page => {
+      const named = name => page.getByRole('treeitem', {name, exact: true});
+      await page.getByRole('button', {name: 'Before'}).focus();
+      for (const [key, label, shows, goes] of JSON.parse(desktop('flat.json'))) {
+        await page.keyboard.press(engine === 'webkit' && process.platform === 'darwin' && key === 'Tab' ? 'Alt+Tab' : key);
+        if (shows) await named(shows).waitFor();
+        if (goes) await named(goes).waitFor({state: 'detached'});
+        expect(await page.evaluate(() => document.activeElement.textContent), key).toBe(label);
       }
     }, [], {}, engine);
   }
@@ -188,6 +208,23 @@ export function registerGroupKeys(published, publishPage) {
       // No label starts with "cx". The page around the fragment must not search for "x".
       await page.keyboard.press('x');
       expect(await page.locator(':focus').textContent()).toBe('Cat');
+    }, [], {}, engine);
+
+    published(`${engine} Tab from the page around a fragment finds an option that turned on`, 'late-' + engine, pageList, null, async (page, mode) => {
+      const {site} = publishPage('late-part-' + engine, latePart, '--fragment', 'part', ...(mode === 'development' ? ['--dev'] : []));
+      const part = readFileSync(join(site, 'index.html'), 'utf8');
+      for (const box of [`<div id="part">${part}</div>`, `<div id="part"><template shadowrootmode="open">${part}</template></div>`]) {
+        const url = `https://late.test/${box.includes('template') ? 'shadow' : ''}`;
+        await page.route(url, route => route.fulfill({contentType: 'text/html', body: `<!doctype html><input id="outside">${box}`}));
+        await page.goto(url);
+        for (const label of ['Turn', '150']) {
+          await page.locator('#outside').focus();
+          await page.keyboard.press('Tab');
+          expect(await page.evaluate(() => (document.activeElement.shadowRoot ?? document).activeElement.textContent)).toBe(label);
+          await page.locator('#outside').focus();
+          await page.getByText('Turn').evaluate(button => button.click());
+        }
+      }
     }, [], {}, engine);
   }
 }
