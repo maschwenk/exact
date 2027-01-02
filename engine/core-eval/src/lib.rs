@@ -1316,6 +1316,9 @@ pub mod op {
         f.stack.push(Value::str(&json));
         Ok(())
     }
+    // The projected-row check compares the product's return handler
+    // with the evaluator's by address. Keep a shared out-of-line copy.
+    #[inline(never)]
     pub fn finish(f: &mut Frame<'_>, s: &Step) -> Result<(), Trap> {
         if f.callbacks.len() != f.callback_base {
             return Err(Trap::Malformed { pc: s.pc });

@@ -1943,10 +1943,15 @@ pixels with ordinary layout across clipping and a fractional move
 At projection setup, prepare a numeric binding once if it reads one
 slot first and then only numbers and fields of the current item.
 Require the selected steps to match ordinary lowering, including
-operands and jump targets. Every forward join must agree on stack
-depth, local count and the types of all values. Bindings of 16 to 512
-steps can use up to 32 number or boolean registers. A smaller body
-keeps ordinary dispatch and the upper bounds limit preparation work.
+operands and jump targets. A product names the return handler from a
+different crate. Keep it out of line so both callers can share its
+address. A different handler still rules out preparing the binding
+(`a_linked_return_keeps_a_projected_number`).
+
+Every forward join must agree on stack depth, local count and the
+types of all values. Bindings of 16 to 512 steps can use up to 32
+number or boolean registers. A smaller body keeps ordinary dispatch
+and the upper bounds limit preparation work.
 Map jump targets to the emitted operations after removing steps that
 only bind a register. Arithmetic can read a register directly in place
 of an adjacent copy if no branch enters between the copy and its use.

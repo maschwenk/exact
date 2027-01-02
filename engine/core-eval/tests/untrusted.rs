@@ -1125,3 +1125,22 @@ fn a_callback_local_reads_its_field_before_the_next_step() {
     );
     assert_eq!(result, Err(Trap::Malformed { pc }));
 }
+
+#[test]
+fn a_linked_return_keeps_a_projected_number() {
+    use exact_core_eval::row_number;
+    use exact_plan::asm::Asm;
+
+    let mut a = Asm::new();
+    a.load_slot(SlotsId(0));
+    for _ in 0..8 {
+        a.number(1.).simple(Opcode::Add);
+    }
+    let wire = a.finish();
+    let mut steps = lower(&wire).unwrap();
+    // A product names the return handler in a different crate.
+    steps.last_mut().unwrap().run = exact_core_eval::op::finish;
+    assert!(row_number(&wire, &steps).is_some());
+    steps.last_mut().unwrap().run = |_, s| Err(Trap::Malformed { pc: s.pc });
+    assert!(row_number(&wire, &steps).is_none());
+}
