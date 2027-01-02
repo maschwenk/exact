@@ -888,13 +888,6 @@ fn gesture_carried_style(id: u32) -> bool {
         Some(Translate | TranslatePercent | TranslateZ | Scale | Opacity | TouchAction)
     )
 }
-/// A page of a stack paints its outer element.
-pub fn page_fills(plan: &Plan) -> bool {
-    plan.nodes.iter().any(|n| {
-        has_prop(plan, &n, PropId::NavigationKey)
-            && node_styles(plan, &n).any(|b| b.is_style(StyleId::BackgroundColor))
-    })
-}
 /// A wrapped sheet heading needs the styled presenter to centre each line.
 pub fn text_styles(plan: &Plan) -> bool {
     plan.nodes.iter().any(|n| {
@@ -1392,7 +1385,7 @@ pub(crate) use bars::{
 };
 pub use bars::{
     clear_bars, header_search, header_shortcuts, header_subtitle, hidden_bars, navigation_chrome,
-    navigation_controls, search_controls, tab_contexts, tab_drops, tab_fade, tab_menus,
+    navigation_controls, page_fills, search_controls, tab_contexts, tab_drops, tab_fade, tab_menus,
     uikit_search,
 };
 use bars::{is_header, projects_bar};

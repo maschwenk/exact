@@ -39,10 +39,10 @@ pub(super) fn emit_sheet_ground(out: &mut String, hooks: &super::SwiftHooks) {
         );
         out.when(
             hooks.page_grounds,
-            r"  // The component of an empty split pane is the child of its page.
+            r"  // A direct child can supply the surface of its page.
   var id = id
   if host.entryByNode[id] == nil, let page = (host.snapshot?.parent(id)).flatMap(UInt32.init(exactly:)),
-    let entry = host.entryByNode[page], entry.visit >> 63 == 1
+    let entry = host.entryByNode[page], entry.visit >> 63 == 1 || entry.modal_group == 0
   {
     id = page
   }
@@ -52,8 +52,25 @@ pub(super) fn emit_sheet_ground(out: &mut String, hooks: &super::SwiftHooks) {
             out,
             r#"  guard let entry = groundEntry(host, id), let page = host.controllers[entry.visit],
     let content = page.viewIfLoaded
-  else {{ return }}
-  applyPageGround(content, routeGround(host, id), base: {base})"#
+  else {{ return }}"#
+        );
+        out.when(
+            hooks.page_grounds,
+            "  let previous = content.backgroundColor\n",
+        );
+        let _ = writeln!(
+            out,
+            "  applyPageGround(content, routeGround(host, id), base: {base})"
+        );
+        out.when(
+            hooks.page_grounds,
+            r"  // A late paint or a colour scope can change after the stack has laid out.
+  if previous != content.backgroundColor, let nav = host.navigation[entry.outlet],
+    nav.topViewController === page, nav.transitionCoordinator == nil, host.viewportOutlet == entry.outlet
+  {
+    host.updateViewportGround()
+  }
+",
         );
         out.when(hooks.chrome_badges, "  host.refreshBarGround(page, id)\n");
     }
@@ -72,7 +89,9 @@ pub(super) fn emit_sheet_ground(out: &mut String, hooks: &super::SwiftHooks) {
   while traits == nil, let node = UInt32(exactly: at) {
     let scope: ExactSceneColourScope? = scene.row(node, .colourscope)
     if let scope, scope.scheme != SceneScopeScheme.inherit.rawValue {
-      traits = .init(userInterfaceStyle: scope.scheme == SceneScopeScheme.dark.rawValue ? .dark : .light)
+      let style = scope.scheme == SceneScopeScheme.dark.rawValue ? UIUserInterfaceStyle.dark : .light
+      // Keep the contrast and the level of the window.
+      traits = .init(traitsFrom: [host.traitCollection, .init(userInterfaceStyle: style)])
     }
     at = scene.parent(node)
   }
@@ -86,7 +105,49 @@ pub(super) fn emit_sheet_ground(out: &mut String, hooks: &super::SwiftHooks) {
     };
     out.when(
         hooks.page_grounds,
-        r"/// The colour of the page that a stack shows. The window has it where the stack ends at the safe area.
+        r"/// A child lies outside the stack’s cached path to its backing. Read its layer
+/// after UIKit has applied the new opacity and colour scheme.
+@MainActor func refreshPageSurfaces(_ host: SessionView, _ scene: Snapshot, _ touched: Set<UInt32>) {
+  var pages = Set<UInt32>()
+  for id in touched {
+    // The page itself changes when its last child leaves.
+    if host.entryByNode[id] != nil { pages.insert(id) }
+    guard let parent = UInt32(exactly: scene.parent(id)), host.entryByNode[parent] != nil,
+      let node = scene.node(id),
+      node.kind == SceneKind.box.rawValue || node.kind == SceneKind.scroll.rawValue
+    else { continue }
+    pages.insert(parent)
+  }
+  var layout = false
+  for page in pages {
+    guard let entry = host.entryByNode[page], entry.modal_group == 0 else { continue }
+    if host.splitColumnCount(entry.outlet) > 1 {
+      paintFitSheet(host, page)
+    } else if let content = host.controllers[entry.visit]?.viewIfLoaded,
+      !showsGround(host, content, routeGround(host, page))
+    {
+      host.navigationAncestors[entry.outlet] = nil
+      layout = true
+    }
+  }
+  if layout { host.layoutEntries() }
+}
+/// Whether the page already shows its fill, or without one what the stack puts behind it.
+@MainActor private func showsGround(_ host: SessionView, _ content: UIView, _ fill: UIColor?)
+  -> Bool
+{
+  if let fill { return content.backgroundColor == fill && content.isOpaque }
+  guard content.backgroundColor != .clear else { return true }
+  // The system background is right unless a painted element stands behind the page.
+  guard content.backgroundColor == .systemBackground, let scene = host.snapshot else { return false }
+  var at = scene.parent(UInt32(clamping: content.tag))
+  while let id = UInt32(exactly: at) {
+    if (scene.row(id, .paint) as ExactScenePaint?) != nil { return false }
+    at = scene.parent(id)
+  }
+  return true
+}
+/// The colour of the page that a stack shows. The window has it where the stack ends at the safe area.
 @MainActor func stackGround(_ host: SessionView) -> UIColor? {
   guard let outlet = host.viewportOutlet, let nav = host.navigation[outlet],
     nav.view.isDescendant(of: host),
@@ -126,15 +187,45 @@ pub(super) fn emit_sheet_ground(out: &mut String, hooks: &super::SwiftHooks) {
 }}"
         );
     }
+    let grouped = super::swift(
+        hooks.grouped_rows,
+        "groupedColours(host, id, paint).0?.resolvedColor(with: traits ?? host.traitCollection).cgColor ?? ",
+        "",
+    );
+    let child = super::swift(
+        hooks.page_grounds,
+        r"  guard entry.modal_group == 0, entry.visit >> 63 == 0, !area.isEmpty,
+    placed.1.insetBy(dx: -0.5, dy: -0.5).contains(area),
+    let scene = host.snapshot
+  else { return nil }
+  if let paint, paint.isHidden || paint.opacity < 1 || paint.mask != nil || paint.cornerRadius != 0 {
+    return nil
+  }
+  // The scene measures children from their page, even before UIKit mounts them.
+  let local = area.offsetBy(dx: -placed.1.minX, dy: -placed.1.minY)
+  var surface: UIColor?
+  for child in scene.children(id) {
+    guard let node = scene.node(child),
+      node.kind == SceneKind.box.rawValue || node.kind == SceneKind.scroll.rawValue,
+      node.frame.insetBy(dx: -0.5, dy: -0.5).contains(local), !translucent(child)
+    else { continue }
+    let owner = host.views[child] ?? host.views[id] ?? placed.0
+    guard let fill = pageGround(node.frame, layer(child), owner.traitCollection, in: local)
+    else { continue }
+    if surface != nil { return nil }
+    surface = fill
+  }
+  return surface",
+        "  return nil",
+    );
     let _ = writeln!(
         out,
-        r#"@MainActor func routeGround(_ host: SessionView, _ id: UInt32) -> UIColor? {{
+        r#"private func boxEdgeFace(_ view: some UIView) -> UIView {{ view }}
+@MainActor func routeGround(_ host: SessionView, _ id: UInt32) -> UIColor? {{
   guard let entry = groundEntry(host, id) else {{ return nil }}
 {glass}  // An empty split pane paints nothing itself.
   let id = entry.visit >> 63 == 1 ? host.snapshot?.children(id).first ?? id : id
   guard let placed = host.placement(id) else {{ return nil }}
-  let effect: ExactSceneEffect? = host.snapshot?.row(id, .effect)
-  if let effect, effect.opacity < 1 {{ return nil }}
   var area = host.entryContent(entry)
   if entry.modal_group != 0 && entry.presentation != ScenePresentation.fullscreen.rawValue {{
     // A sheet can be taller than its page, which starts below its bar in a covered window too.
@@ -143,14 +234,23 @@ pub(super) fn emit_sheet_ground(out: &mut String, hooks: &super::SwiftHooks) {
   }} else if area.isEmpty, let outlet = host.snapshot?.node(entry.outlet)?.frame {{
     area.size = outlet.size
   }}
-  let paint = host.{paint} ?? host.views[id]?.layer ?? comingPaint(host, id)
-  return pageGround(placed.1, paint, {traits}, in: area)
+  func layer(_ id: UInt32) -> CALayer? {{
+    host.{paint} ?? host.views[id].map {{ boxEdgeFace($0).layer }} ?? comingPaint(host, id)
+  }}
+  func translucent(_ id: UInt32) -> Bool {{
+    let effect: ExactSceneEffect? = host.snapshot?.row(id, .effect)
+    return (effect?.opacity ?? 1) < 1
+  }}
+  guard !translucent(id) else {{ return nil }}
+  let paint = layer(id)
+  if let fill = pageGround(placed.1, paint, {traits}, in: area) {{ return fill }}
+{child}
 }}
 /// The paint of a page that has no box yet. UIKit reads the colour of its title as it attaches it.
 @MainActor private func comingPaint(_ host: SessionView, _ id: UInt32) -> CALayer? {{
   guard let scene = host.snapshot, let paint: ExactScenePaint = scene.row(id, .paint) else {{ return nil }}
 {scheme}  let layer = CALayer()
-  layer.backgroundColor = host.packedColour(paint.background_light, paint.background_dark, in: traits).cgColor
+  layer.backgroundColor = {grouped}host.packedColour(paint.background_light, paint.background_dark, in: traits).cgColor
   layer.cornerRadius = paintRadii(paint).reduce(0) {{ max($0, $1.0, $1.1) }}
   return layer
 }}
